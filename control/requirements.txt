@@ -1,0 +1,8 @@
+# Console, 3D viewer and planner. SAM3 runs in its own GPU environment.
+numpy==2.2.6
+scipy==1.15.3
+pillow==12.1.1
+PyYAML==6.0.3
+pybullet==3.2.7
+yourdfpy==0.0.60
+viser==1.1.1

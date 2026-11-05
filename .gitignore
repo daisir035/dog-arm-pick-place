@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+deploy.env
+server/server.env
+control/.access_key
+runs/

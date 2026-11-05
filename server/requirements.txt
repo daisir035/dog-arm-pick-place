@@ -1,0 +1,5 @@
+# Robot board. pyrealsense2 and pyAgxArm are installed from local wheels; see docs/DEPLOYMENT.md.
+numpy
+pillow
+python-can==4.6.1
+pyrealsense2==2.59.1.11053

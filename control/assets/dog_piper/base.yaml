@@ -1,0 +1,22 @@
+# Copyright (c) 2024-2025 Ziqi Fan
+# SPDX-License-Identifier: Apache-2.0
+
+0315:
+  dt: 0.005
+  decimation: 4
+  # V2 poseControlCfg; these gains are separate from the ONNX policy gains.
+  fixed_kp: [100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 0.0, 0.0, 0.0, 0.0]
+  fixed_kd: [1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 0.5, 0.5, 0.5, 0.5]
+  passive_kd: 2.0
+  pose_duration: 2.0
+  lie_down_pos: [0.0, 1.55, -2.65, 0.0, 1.55, -2.65, 0.0, -1.55, 2.65, 0.0, -1.55, 2.65, 0.0, 0.0, 0.0, 0.0]
+  num_of_dofs: 16
+  wheel_indices: [12, 13, 14, 15]
+  torque_limits: [45.0, 45.0, 45.0, 45.0,
+                  45.0, 45.0, 45.0, 45.0,
+                  45.0, 45.0, 45.0, 45.0,
+                  24.0, 24.0, 24.0, 24.0]
+  default_dof_pos: [0.0, 0.79, -1.43, 0.0, 0.79, -1.43, 0.0, -0.79, 1.43, 0.0, -0.79, 1.43, 0.0, 0.0, 0.0, 0.0]
+  joint_names: ["FL_hip_joint", "FL_thigh_joint", "FL_calf_joint", "FR_hip_joint", "FR_thigh_joint", "FR_calf_joint", "RL_hip_joint", "RL_thigh_joint", "RL_calf_joint", "RR_hip_joint", "RR_thigh_joint", "RR_calf_joint", "FL_wheel_joint", "FR_wheel_joint", "RL_wheel_joint", "RR_wheel_joint"]
+  joint_controller_names: ["FL_hip_controller", "FL_thigh_controller", "FL_calf_controller", "FR_hip_controller", "FR_thigh_controller", "FR_calf_controller", "RL_hip_controller", "RL_thigh_controller", "RL_calf_controller", "RR_hip_controller", "RR_thigh_controller", "RR_calf_controller", "FL_wheel_controller", "FR_wheel_controller", "RL_wheel_controller", "RR_wheel_controller"]
+  joint_mapping: [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 3, 7, 11, 15]

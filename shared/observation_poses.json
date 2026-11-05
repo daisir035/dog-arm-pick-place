@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "angle_unit": "degree",
+  "joint_names": [
+    "piper_joint1",
+    "piper_joint2",
+    "piper_joint3",
+    "piper_joint4",
+    "piper_joint5",
+    "piper_joint6"
+  ],
+  "execution_ready": false,
+  "grab": {
+    "joint_degrees": [
+      -90,
+      62.22108896984515,
+      -62.385358684577845,
+      -0.8025586235780883,
+      58.919152088247536,
+      1.7894652370122603
+    ],
+    "dog_mode": "RLFSMStatePassive",
+    "entry_pose_key": "lie_down_pos",
+    "kp": 0,
+    "kd_config_key": "passive_kd",
+    "required_feedback": [
+      "lying_supported",
+      "passive_mode_confirmed",
+      "body_and_joints_settled"
+    ],
+    "reference": {
+      "pose_file": "skills/grab_skill/sam3/recorded_j6_pose.json",
+      "pose_xyz_rpy": [
+        0.203886,
+        0.007018,
+        0.361868,
+        3.1359901466908915,
+        0.6327167604329844,
+        -3.1315919169758657
+      ],
+      "ik_joint_degrees": [
+        2.278179306665072,
+        62.22108896984515,
+        -62.385358684577845,
+        -0.8025586235780883,
+        58.919152088247536,
+        1.7894652370122603
+      ],
+      "method": "Bounded numerical IK, piper_base_link to piper_flange_link, R=Rz(yaw)Ry(pitch)Rx(roll); replace J1 with absolute -90 degrees after solving.",
+      "status": "model_derived_not_hardware_validated"
+    }
+  },
+  "place": {
+    "joint_degrees": [
+      90.0,
+      68.09312863147704,
+      -88.43771743526302,
+      0.0,
+      67.78325852783514,
+      0.0
+    ],
+    "dog_mode": "standing_position_hold",
+    "pose_key": "default_dof_pos",
+    "required_feedback": [
+      "standing_mode_confirmed",
+      "body_and_joints_settled",
+      "object_retained"
+    ],
+    "status": "demo_candidate_not_hardware_validated",
+    "reference": {
+      "previous_joint_degrees": [
+        90,
+        60,
+        -60,
+        0,
+        30,
+        0
+      ],
+      "camera_position_base_m": [
+        -0.03791069401448634,
+        0.31012342291761974,
+        0.4765074855510259
+      ],
+      "previous_camera_position_base_m": [
+        -0.03791069520915756,
+        0.31012342171186424,
+        0.4315074906361337
+      ],
+      "optical_down_angle_degrees": 64.99923446387851,
+      "method": "URDF FK and existing J6_TO_CAMERA calibration; camera raised 45 mm; optical down-angle target 65 degrees",
+      "status": "model_derived_not_hardware_validated"
+    }
+  }
+}

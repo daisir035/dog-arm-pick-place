@@ -1,0 +1,12 @@
+{
+  "description": "Camera pose in the J6 flange frame: x y z (m), qx qy qz qw. Recalibrate whenever the camera is remounted.",
+  "flange_to_camera": [
+    -0.07275644127258876,
+    0.03791068622426816,
+    0.0627231221664346,
+    -0.13811465529432848,
+    0.13853707556273198,
+    -0.6987380989301556,
+    0.6881111027958545
+  ]
+}
