@@ -57,6 +57,20 @@ def validate_switch_plan(plan, settings, part, *, now=None, execute=False):
     normal = finite_vector(plan['normal_base'], 3, 'normal')
     if abs(np.linalg.norm(normal) - 1.) > .001 or abs(normal[2]) > .35:
         raise ValueError('invalid switch wall normal')
+    direction = finite_vector(plan['press_direction_base'], 3, 'press direction')
+    if (abs(np.linalg.norm(direction) - 1.) > .001 or abs(direction[2]) > 1e-6
+            or direction @ normal > -.93):
+        raise ValueError('switch contact direction must be horizontal and into the wall')
+    tilt = float(plan['tool_tilt_degrees'])
+    if not np.isfinite(tilt) or not 0 <= tilt <= 75 or plan.get('contact_motion') != 'linear_fixed_orientation':
+        raise ValueError('invalid switch contact motion or tilt')
+    start = finite_vector(plan['press_flange_start_pose'], 6, 'flange start')
+    end = finite_vector(plan['press_flange_end_pose'], 6, 'flange end')
+    if np.any(np.abs(start[[3, 5]]) > np.pi) or abs(start[4]) > np.pi / 2:
+        raise ValueError('invalid switch Cartesian Euler angles')
+    if (not np.allclose(start[3:], end[3:], atol=1e-8) or abs(start[2] - end[2]) > 1e-8
+            or not np.allclose(end[:3] - start[:3], direction * (settings['standoff_m'] + settings['press_depth_m']), atol=1e-7)):
+        raise ValueError('switch Cartesian path must keep orientation and move horizontally')
     up = finite_vector(plan['up_base'], 3, 'up direction')
     if abs(np.linalg.norm(up) - 1.) > .001 or abs(up @ normal) > .001 or up[2] < .9:
         raise ValueError('invalid switch up direction')
@@ -71,16 +85,16 @@ def validate_switch_plan(plan, settings, part, *, now=None, execute=False):
         q = finite_vector(q, 6, 'press joints')
         position = finite_vector(position, 3, 'press tip')
         offset = position - point
-        depth = float(offset @ normal)
-        if (abs(q).max() > 2 * np.pi or np.linalg.norm(offset - depth * normal) > .001
-                or not -settings['press_depth_m'] - 1e-6 <= depth <= settings['standoff_m'] + 1e-6):
+        depth = float(offset @ direction)
+        if (abs(q).max() > 2 * np.pi or np.linalg.norm(offset - depth * direction) > 1e-6
+                or not -settings['standoff_m'] - 1e-6 <= depth <= settings['press_depth_m'] + 1e-6):
             raise ValueError('switch press path leaves the bounded contact line')
-        if previous is not None and not 0 < previous - depth <= .0011:
+        if previous is not None and not 0 < depth - previous <= .0011:
             raise ValueError('switch press path must advance in small steps')
         previous = depth
-    if abs((np.asarray(paths[1][0]) - point) @ normal - settings['standoff_m']) > 1e-6:
+    if abs((np.asarray(paths[1][0]) - point) @ direction + settings['standoff_m']) > 1e-6:
         raise ValueError('switch press path must start at standoff')
-    if abs(previous + settings['press_depth_m']) > 1e-6:
+    if abs(previous - settings['press_depth_m']) > 1e-6:
         raise ValueError('switch press path must end at the configured depth')
     if not np.allclose(paths[0][0], plan['approach_joints_rad'], atol=1e-9):
         raise ValueError('switch approach does not match press start')

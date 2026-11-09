@@ -106,6 +106,60 @@ class SettingsTests(unittest.TestCase):
 
 
 class PlanningTests(unittest.TestCase):
+    def test_high_target_uses_tilt_without_changing_contact_height(self):
+        from arm_only_plan_switch import plan_capture
+        scene = rocker()
+        scene['T_camera'] = np.array([[0., 0., 1., -.20], [-1., 0., 0., 0.],
+                                     [0., -1., 0., .73], [0., 0., 0., 1.]])
+        scene['joints_rad'] = np.deg2rad([.6, 71, -127, -1, 31, -89])
+        # Synthetic contact pad offset; the tilted leading pad is not the jaw centerline.
+        settings = dict(load_settings(), tool_tip_flange_m=[0, .004, .1455], contact_radius_m=.012)
+        with tempfile.TemporaryDirectory() as directory:
+            capture, output = Path(directory) / 'switch.npz', Path(directory) / 'switch.json'
+            np.savez_compressed(capture, **scene)
+            plan = plan_capture(capture, output, part='upper', settings=settings)
+            validate_switch_plan(plan, settings, 'upper')
+            timing = json.loads((Path(directory) / 'switch_timing.json').read_text())
+            self.assertIsNone(timing['last_failed_stage'])
+            self.assertGreater(plan['tool_tilt_degrees'], 0)
+            path = np.asarray(plan['press_tip_path_base_m'])
+            self.assertGreater(path[0, 2], .74)
+            np.testing.assert_allclose(path[:, 2], path[0, 2], atol=1e-10)
+            np.testing.assert_allclose(plan['press_flange_start_pose'][3:], plan['press_flange_end_pose'][3:])
+            self.assertAlmostEqual(plan['press_flange_start_pose'][2], plan['press_flange_end_pose'][2])
+
+    def test_tilted_wall_still_gets_horizontal_contact_and_valid_cartesian_endpoints(self):
+        from arm_only_plan_switch import plan_capture
+        from arm_only_switch import validate_cartesian_endpoints
+        from scipy.spatial.transform import Rotation
+        scene = rocker()
+        transform = np.array([[0., 0., 1., -.06], [-1., 0., 0., 0.],
+                              [0., -1., 0., .42], [0., 0., 0., 1.]])
+        rotation = Rotation.from_euler('y', 5, degrees=True).as_matrix()
+        transform[:3, :3] = rotation @ transform[:3, :3]
+        # Rotate the scene about the target height instead of around the origin.
+        transform[:3, 3] = rotation @ (transform[:3, 3] - [0, 0, .42]) + [0, 0, .42]
+        scene['T_camera'] = transform
+        scene['joints_rad'] = np.deg2rad([0, 60, -60, 0, 0, 0])
+        settings = load_settings()
+        with tempfile.TemporaryDirectory() as directory:
+            capture, output = Path(directory) / 'switch.npz', Path(directory) / 'switch.json'
+            np.savez_compressed(capture, **scene)
+            plan = plan_capture(capture, output, part='upper', settings=settings)
+            self.assertGreater(abs(plan['normal_base'][2]), .05)
+            np.testing.assert_allclose(np.asarray(plan['press_tip_path_base_m'])[:, 2], plan['press_point_base_m'][2])
+            validate_switch_plan(plan, settings, 'upper')
+            validate_cartesian_endpoints(plan, settings)
+            bad = copy.deepcopy(plan)
+            for key in ('press_flange_start_pose', 'press_flange_end_pose'):
+                bad[key][0] += .01
+            with self.assertRaisesRegex(ValueError, 'calibrated contact point'):
+                validate_cartesian_endpoints(bad, settings)
+            bad = copy.deepcopy(plan)
+            bad['press_flange_end_pose'][2] += .005
+            with self.assertRaisesRegex(ValueError, 'horizontally'):
+                validate_switch_plan(bad, settings, 'upper')
+
     def test_real_planner_checks_both_directions_and_binds_the_selected_half(self):
         from arm_only_plan_switch import plan_capture
         scene = rocker()
@@ -224,6 +278,53 @@ class WorkflowTests(unittest.TestCase):
 
 
 class FeedbackTests(unittest.TestCase):
+    def test_linear_contact_uses_one_fixed_orientation_cartesian_target(self):
+        from arm_only_switch import follow_linear_segment
+        from unittest.mock import MagicMock
+        start = [.25, 0, .7, 0, .6, 0]
+        target = [.29, 0, .7, 0, .6, 0]
+        pose = list(start)
+        robot = MagicMock()
+        robot.get_flange_pose.side_effect = lambda: SimpleNamespace(msg=list(pose), timestamp=time.time())
+        robot.get_joint_angles.side_effect = lambda: SimpleNamespace(msg=[.2] * 6, timestamp=time.time())
+        robot.move_l.side_effect = lambda p: pose.__setitem__(slice(None), p)
+        with patch('arm_only_switch.time.sleep'):
+            follow_linear_segment(robot, start, target, monitor=lambda: None)
+        self.assertTrue(robot.move_l.called)
+        self.assertTrue(all(call.args[0] == target for call in robot.move_l.call_args_list))
+        self.assertFalse(robot.move_j.called)
+
+    def test_linear_contact_guard_holds_measured_joints_on_vertical_drift(self):
+        from arm_only_switch import follow_linear_segment
+        from unittest.mock import MagicMock
+        start, target = [.25, 0, .7, 0, .6, 0], [.29, 0, .7, 0, .6, 0]
+        pose = list(start)
+        robot = MagicMock()
+        robot.get_flange_pose.side_effect = lambda: SimpleNamespace(msg=list(pose), timestamp=time.time())
+        robot.get_joint_angles.return_value = SimpleNamespace(msg=[.2] * 6, timestamp=time.time())
+        robot.move_l.side_effect = lambda p: pose.__setitem__(2, .72)
+        def monitor():
+            if pose[2] > .701:
+                raise RuntimeError('horizontal contact line')
+        with patch('arm_only_switch.time.sleep'), self.assertRaisesRegex(RuntimeError, 'horizontal contact line'):
+            follow_linear_segment(robot, start, target, monitor=monitor)
+        self.assertEqual(robot.move_l.call_count, 1)
+        self.assertEqual(robot.move_j.call_args.args[0], [.2] * 6)
+
+    def test_linear_guard_can_hold_last_valid_joints_when_joint_feedback_stales(self):
+        from arm_only_switch import follow_linear_segment
+        from unittest.mock import MagicMock
+        start, target = [.25, 0, .7, 0, .6, 0], [.29, 0, .7, 0, .6, 0]
+        robot = MagicMock()
+        robot.get_flange_pose.side_effect = lambda: SimpleNamespace(msg=list(start), timestamp=time.time())
+        fresh = SimpleNamespace(msg=[.2] * 6, timestamp=time.time())
+        stale = SimpleNamespace(msg=[.9] * 6, timestamp=time.time() - 1.)
+        robot.get_joint_angles.side_effect = [fresh, fresh, stale, stale]
+        with patch('arm_only_switch.time.sleep'), self.assertRaisesRegex(RuntimeError, 'stale joint'):
+            follow_linear_segment(robot, start, target, monitor=lambda: None, timeout=.05)
+        self.assertEqual(robot.move_l.call_count, 1)
+        self.assertEqual(robot.move_j.call_args.args[0], [.2] * 6)
+
     def test_frozen_feedback_is_rejected_even_when_other_can_packets_are_healthy(self):
         from arm_only_switch import fresh_feedback
         feedback = SimpleNamespace(msg=[0.] * 6, timestamp=100., hz=100.)

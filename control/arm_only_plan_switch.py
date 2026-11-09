@@ -1,10 +1,12 @@
 """Fresh upright rocker localization and bounded closed-finger press planning."""
 import json
 from contextlib import nullcontext
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
 from scipy.ndimage import binary_dilation, label
+from scipy.spatial.transform import Rotation
 
 from arm_only_plan_core import ArmChain, World, collision_model, cuboid_mesh, joint_path
 from arm_only_plan_grasp import scene_points
@@ -127,41 +129,63 @@ def plan_capture(capture, output, *, part, settings, session=None, age_s=0.):
         chain = session.chain
     tip = np.asarray(settings['tool_tip_flange_m'])
     point, normal, up = geometry['point'], geometry['normal'], geometry['up']
-    rotation = np.column_stack([geometry['right'], -up, -normal])
-    offsets = np.linspace(settings['standoff_m'], -settings['press_depth_m'],
+    direction = -normal.copy()
+    direction[2] = 0.
+    direction /= np.linalg.norm(direction)
+    offsets = np.linspace(-settings['standoff_m'], settings['press_depth_m'],
                           int(np.ceil((settings['standoff_m'] + settings['press_depth_m']) / .001)) + 1)
-    joints, targets = [], []
-    with timing.stage('switch_ik'):
-        for offset in offsets:
-            target = point + normal * offset
-            q = chain.solve(rotation, target - rotation @ tip,
-                            [joints[-1] if joints else observation, observation], iterations=150,
-                            position_tolerance=.0001, angle_tolerance=.001)
-            if q is None:
-                raise RuntimeError('switch press is unreachable from this observation')
-            actual = chain.forward(q)
-            if np.linalg.norm(actual[:3, 3] + actual[:3, :3] @ tip - target) > .0003:
-                raise RuntimeError('switch IK contact error exceeds tolerance')
-            joints.append(q)
-            targets.append(target)
+    targets = [point + direction * offset for offset in offsets]
     context = collision_model(DEFAULT_URDF) if session is None else nullcontext(session.collision)
-    with context as (client, arm), timing.stage('switch_collision_checks'):
+    reasons = Counter()
+    solved = None
+    with context as (client, arm):
         clutter = geometry['clutter']
         mesh = cuboid_mesh(clutter - .004, clutter + .004) if len(clutter) else None
         world = World(client, arm, point, normal, table_half=(1., 1.), clutter=mesh)
         try:
-            counts = [check_path(world, observation, joints[0], geometry, settings)]
-            for path in (joints, joints[::-1]):
-                counts.append(sum(check_path(world, a, b, geometry, settings, contact=True)
-                                  for a, b in zip(path, path[1:])))
-            counts.append(check_path(world, joints[0], observation, geometry, settings))
+            for tilt in (0, 15, 30, 45, 60, 75):
+                angle = np.deg2rad(tilt)
+                tool_z = direction * np.cos(angle) + np.array([0., 0., 1.]) * np.sin(angle)
+                rotation = np.column_stack([geometry['right'], np.cross(tool_z, geometry['right']), tool_z])
+                joints = []
+                try:
+                    with timing.stage('switch_ik'):
+                        for target in targets:
+                            q = chain.solve(rotation, target - rotation @ tip,
+                                [joints[-1] if joints else observation, observation], iterations=150,
+                                position_tolerance=.0001, angle_tolerance=.001)
+                            if q is None:
+                                raise RuntimeError('unreachable')
+                            actual = chain.forward(q)
+                            if np.linalg.norm(actual[:3, 3] + actual[:3, :3] @ tip - target) > .0003:
+                                raise RuntimeError('IK contact error exceeds tolerance')
+                            joints.append(q)
+                    with timing.stage('switch_collision_checks'):
+                        counts = [check_path(world, observation, joints[0], geometry, settings)]
+                        for path in (joints, joints[::-1]):
+                            counts.append(sum(check_path(world, a, b, geometry, settings, contact=True)
+                                              for a, b in zip(path, path[1:])))
+                        counts.append(check_path(world, joints[0], observation, geometry, settings))
+                    solved = tilt, rotation, joints, counts
+                    break
+                except RuntimeError as error:
+                    reasons[str(error)] += 1
         finally:
             world.close()
+    if solved is None:
+        raise RuntimeError(f'no feasible tilted switch press: {dict(reasons)}')
+    timing.last_failed_stage = None
+    timing.flush()
+    tilt, rotation, joints, counts = solved
+    rpy = Rotation.from_matrix(rotation).as_euler('xyz').tolist()
     plan = dict(mode='arm_only_switch_press', source=SOURCE, part=part, object_name=name,
         captured_at=captured_at, settings=settings, observation_joints_rad=observation.tolist(),
         approach_joints_rad=joints[0].tolist(), press_path_joints_rad=[q.tolist() for q in joints],
         press_tip_path_base_m=[p.tolist() for p in targets], press_point_base_m=point.tolist(),
         normal_base=normal.tolist(), up_base=up.tolist(), safe_radius_m=geometry['radius'],
+        press_direction_base=direction.tolist(), tool_tilt_degrees=tilt, contact_motion='linear_fixed_orientation',
+        press_flange_start_pose=[*(targets[0] - rotation @ tip), *rpy],
+        press_flange_end_pose=[*(targets[-1] - rotation @ tip), *rpy],
         collision_checks=[dict(phase=phase, samples=count) for phase, count in zip(PHASES, counts)],
         execution_ready=settings['calibrated'], light_state='unverified')
     Path(output).write_text(json.dumps(plan, ensure_ascii=False, indent=2, allow_nan=False))

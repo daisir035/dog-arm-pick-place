@@ -127,15 +127,17 @@ def switch_trajectory(plan, *, source, job_id):
         add('observe', observe, '本次实际观察位', 0.)
         add('switch_approach', path[0], '接近所选开关区域', 3.)
         for q in path[1:]:
-            add('switch_press', q, '按压' + ('上半部' if plan['part'] == 'upper' else '下半部'), .25)
+            add('switch_press', q, '水平按压' + ('上半部' if plan['part'] == 'upper' else '下半部'), .25)
         for q in path[-2::-1]:
-            add('switch_retreat', q, '撤离开关', .25)
+            add('switch_retreat', q, '水平撤离开关', .25)
         add('switch_observation', observe, '返回本次观察位', 3.)
-        geometry = {key:plan[key] for key in ('press_point_base_m', 'normal_base', 'up_base', 'part', 'settings', 'safe_radius_m')}
+        geometry = {key:plan[key] for key in ('press_point_base_m', 'normal_base', 'up_base', 'part', 'settings',
+                                             'safe_radius_m', 'press_direction_base', 'tool_tilt_degrees')}
     half = ('上半部' if plan['part'] == 'upper' else '下半部') if plan else '等待选区规划'
     return dict(action='switch', source=source, job_id=job_id, title=f'开关按压 · {half}',
         notice=('历史规划，仅供回放。' if source == 'historical' else '') +
             ('未标定，仅供预览。' if plan and not plan['settings']['calibrated'] else '') +
+            (f"末端上仰 {plan['tool_tilt_degrees']:.0f}°，接触点保持高度水平进退。" if plan else '') +
             '按一次后撤回本次观察位；不预设上下对应亮灭。回放不表示实机或灯状态已验证。' +
             ('当前姿态尚未读取，模型为占位示意。' if plan is None else ''),
         execution_ready=False, empty_run=False, keyframes=frames, geometry=geometry,

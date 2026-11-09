@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from arm_only_camera import flange_transform
+from arm_only_camera import flange_transform, flange_pose_error
 from arm_only_events import emit
 from arm_only_observe import CAN_CHANNEL, follow_joint_segment, wait_feedback
 from arm_only_perception import capture_object, capture_rgbd, warm_up_camera
@@ -32,7 +32,7 @@ def check_closed_empty(effector):
     fresh_feedback(feedback, 'gripper')
 
 
-def check_tip(flange_pose, plan, settings):
+def check_tip(flange_pose, plan, settings, *, contact=False):
     transform = flange_transform(flange_pose)
     tip = transform[:3, 3] + transform[:3, :3] @ settings['tool_tip_flange_m']
     offset = tip - plan['press_point_base_m']
@@ -41,7 +41,80 @@ def check_tip(flange_pose, plan, settings):
     lateral = np.linalg.norm(offset - normal * depth)
     if depth < -settings['press_depth_m'] - .002 or (depth < .012 and lateral > plan['safe_radius_m']):
         raise RuntimeError('switch contact guard: tip left selected region or exceeded press depth')
+    if contact:
+        direction = np.asarray(plan['press_direction_base'])
+        travel = float(offset @ direction)
+        deviation = np.linalg.norm(offset - direction * travel)
+        if (deviation > min(.002, plan['safe_radius_m']) or travel < -settings['standoff_m'] - .002
+                or travel > settings['press_depth_m'] + .002):
+            raise RuntimeError('switch contact guard: tip left horizontal contact line')
     return tip
+
+
+def validate_cartesian_endpoints(plan, settings):
+    for key, point in [('press_flange_start_pose', plan['press_tip_path_base_m'][0]),
+                       ('press_flange_end_pose', plan['press_tip_path_base_m'][-1])]:
+        flange = flange_transform(plan[key])
+        actual = flange[:3, 3] + flange[:3, :3] @ settings['tool_tip_flange_m']
+        if np.linalg.norm(actual - point) > 1e-6:
+            raise ValueError('switch Cartesian endpoint does not match the calibrated contact point')
+        angle = np.deg2rad(plan['tool_tilt_degrees'])
+        axis = np.asarray(plan['press_direction_base']) * np.cos(angle) + [0., 0., np.sin(angle)]
+        if np.linalg.norm(flange[:3, 2] - axis) > 1e-6:
+            raise ValueError('switch Cartesian orientation does not match the selected tilt')
+
+
+def follow_linear_segment(robot, start, target, *, monitor, timeout=20.):
+    """Keep flange orientation fixed: its calibrated contact point follows the same line."""
+    start, target = np.asarray(start, dtype=float), np.asarray(target, dtype=float)
+    if (start.shape != (6,) or target.shape != (6,) or not np.isfinite([start, target]).all()
+            or abs(start[2] - target[2]) > 1e-8 or not np.allclose(start[3:], target[3:], atol=1e-8)):
+        raise ValueError('contact MoveL requires finite horizontal endpoints with fixed orientation')
+    feedback = fresh_feedback(robot.get_flange_pose(), 'flange')
+    error, angle = flange_pose_error(start, feedback.msg)
+    if error > .002 or angle > .01:
+        raise RuntimeError('actual flange does not match the checked contact start')
+    last_joints = np.asarray(fresh_feedback(robot.get_joint_angles(), 'joint').msg, dtype=float)
+    if last_joints.shape != (6,) or not np.isfinite(last_joints).all():
+        raise RuntimeError('invalid joint feedback before contact MoveL')
+    automatic = robot.get_auto_set_motion_mode_enabled()
+    deadline, stable = time.monotonic() + timeout, 0
+    try:
+        robot.set_motion_mode('l')
+        robot.set_auto_set_motion_mode_enabled(False)
+        while stable < 3:
+            if time.monotonic() > deadline or not robot.is_ok():
+                raise RuntimeError('switch MoveL timed out or lost communication')
+            measured = np.asarray(fresh_feedback(robot.get_joint_angles(), 'joint').msg, dtype=float)
+            if measured.shape != (6,) or not np.isfinite(measured).all():
+                raise RuntimeError('invalid joint feedback during contact MoveL')
+            last_joints = measured.copy()
+            monitor()
+            feedback = fresh_feedback(robot.get_flange_pose(), 'flange')
+            error, angle = flange_pose_error(target, feedback.msg)
+            if angle > .01:
+                raise RuntimeError('switch MoveL changed the fixed contact orientation')
+            robot.move_l(target.tolist())
+            stable = stable + 1 if error <= .0005 else 0
+            time.sleep(.05)
+        monitor()
+    except BaseException:
+        # Switching to J mode is necessary: an outstanding MoveL must be replaced.
+        try:
+            try:
+                measured = np.asarray(fresh_feedback(robot.get_joint_angles(), 'joint').msg, dtype=float)
+                if measured.shape == (6,) and np.isfinite(measured).all():
+                    last_joints = measured
+            except (RuntimeError, ValueError, TypeError):
+                pass
+            if robot.is_ok():
+                robot.set_motion_mode('j')
+                robot.move_j(last_joints.tolist())
+        except Exception:
+            pass
+        raise
+    finally:
+        robot.set_auto_set_motion_mode_enabled(automatic)
 
 
 def connect_arm():
@@ -68,36 +141,46 @@ def connect_arm():
 
 def execute_plan(plan, settings, part):
     validate_switch_plan(plan, settings, part, execute=True)
+    validate_cartesian_endpoints(plan, settings)
     robot, effector = connect_arm()
     try:
-        def monitor():
+        path = np.asarray(plan['press_path_joints_rad'])
+        tip_path = np.asarray(plan['press_tip_path_base_m'])
+        direction = np.asarray(plan['press_direction_base'])
+        distances = (tip_path - plan['press_point_base_m']) @ direction
+
+        def monitor(*, contact=False):
             enabled = robot.get_joints_enable_status_list()
             if not effector.is_ok() or len(enabled) != 6 or not all(enabled):
                 raise RuntimeError('switch lost enabled arm/gripper feedback')
             check_closed_empty(effector)
-            fresh_feedback(robot.get_joint_angles(), 'joint')
+            joints = fresh_feedback(robot.get_joint_angles(), 'joint')
             flange = fresh_feedback(robot.get_flange_pose(), 'flange')
-            return check_tip(flange.msg, plan, settings)
+            tip = check_tip(flange.msg, plan, settings, contact=contact)
+            if contact:
+                travel = (tip - plan['press_point_base_m']) @ direction
+                expected = [np.interp(travel, distances, path[:, i]) for i in range(6)]
+                actual = np.asarray(joints.msg, dtype=float)
+                if actual.shape != (6,) or not np.isfinite(actual).all() or np.max(np.abs(actual - expected)) > np.deg2rad(.5):
+                    raise RuntimeError('switch MoveL left the checked IK branch')
+            return tip
 
         current = np.asarray(plan['observation_joints_rad'])
         # Keep the observation time and start-pose guard before the first command.
         validate_switch_plan(plan, settings, part, execute=True)
         robot.set_speed_percent(5)
-        path = plan['press_path_joints_rad']
-        stages = [('switch_approach', path[0], None)]
-        stages += [('switch_press', q, p) for q, p in zip(path[1:], plan['press_tip_path_base_m'][1:])]
-        stages += [('switch_retreat', q, None) for q in path[-2::-1]]
-        stages += [('switch_observation', plan['observation_joints_rad'], None)]
-        for phase, target, expected in stages:
-            print('move', phase, flush=True)
-            if phase == 'switch_press':
-                validate_switch_plan(plan, settings, part, execute=True)
-            current = follow_joint_segment(robot, current, target, timeout=20.,
-                tolerance_degrees=.05, monitor=monitor)
-            if phase == 'switch_press':
-                if np.linalg.norm(monitor() - expected) > .002:
-                    # The completed segment is already holding its measured endpoint.
-                    raise RuntimeError('switch contact guard: tip did not reach the planned press step')
+        print('move switch_approach', flush=True)
+        follow_joint_segment(robot, current, path[0], timeout=20., tolerance_degrees=.05, monitor=monitor)
+        start, end = plan['press_flange_start_pose'], plan['press_flange_end_pose']
+        validate_switch_plan(plan, settings, part, execute=True)
+        print('move switch_press', flush=True)
+        follow_linear_segment(robot, start, end, monitor=lambda: monitor(contact=True))
+        print('move switch_retreat', flush=True)
+        follow_linear_segment(robot, end, start, monitor=lambda: monitor(contact=True))
+        print('move switch_observation', flush=True)
+        actual = fresh_feedback(robot.get_joint_angles(), 'joint')
+        follow_joint_segment(robot, actual.msg, plan['observation_joints_rad'], timeout=20.,
+                             tolerance_degrees=.05, monitor=monitor)
     finally:
         robot.disconnect()
 
@@ -123,7 +206,7 @@ def run_switch(part, run_dir, *, execute=False):
     else:
         remaining = max(0., MAX_AGE - (time.time() - plan['captured_at']))
         emit('switch_confirmation', part=part, point=plan['press_point_base_m'],
-             press_depth_m=settings['press_depth_m'], remaining_s=remaining)
+             press_depth_m=settings['press_depth_m'], tool_tilt_degrees=plan['tool_tilt_degrees'], remaining_s=remaining)
         answer = input(f"按压{'上' if part == 'upper' else '下'}半部，行程 {settings['press_depth_m'] * 1000:.1f} mm。"
                        '核对区域、末端与现场后输入 PRESS；其他输入取消：')
         if answer.strip() != 'PRESS':
