@@ -23,8 +23,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 TERMINAL = {'completed', 'failed', 'cancelled', 'interrupted'}
 MAINTENANCE = {'enable':'enable', 'can_reset':'can-reset', 'home':'home'}
-ACTIONS = {'status', 'check', 'camera', 'grab_preview', 'place_preview', 'grab', 'place', *MAINTENANCE}
-MOTION = {'grab', 'place'}
+ACTIONS = {'status', 'check', 'camera', 'grab_preview', 'place_preview', 'switch_preview', 'grab', 'place', 'switch', *MAINTENANCE}
+MOTION = {'grab', 'place', 'switch'}
+OBSERVED = {'camera', 'grab', 'place', 'switch', 'switch_preview'}
 REQUIRES_ACK = MOTION | {'enable', 'home'}
 SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
        '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3']
@@ -185,7 +186,7 @@ class Console:
             self.visualization = {k:data[k] for k in ('revision', 'title', 'notice', 'source', 'job_id', 'action')}
 
     def replay_saved(self, action):
-        if action not in {'grab', 'place'}:
+        if action not in {'grab', 'place', 'switch'}:
             raise ValueError('不支持的规划类型')
         with self.lock:
             if self.active is not None:
@@ -203,7 +204,7 @@ class Console:
                     continue
         raise ValueError('没有可回放的已保存规划；可先查看流程参考动作')
 
-    def command(self, action, name, job_id, empty_run=False):
+    def command(self, action, name, job_id, empty_run=False, *, part=None):
         if action not in ACTIONS or not re.fullmatch('[0-9a-f]{32}', job_id):
             raise ValueError('不支持的命令')
         if not isinstance(name, str) or len(name) > 256 or any(ord(c) < 32 for c in name):
@@ -212,6 +213,11 @@ class Console:
             raise ValueError('请输入目标名称，例如 red cube')
         if empty_run and action not in {'place', 'place_preview'}:
             raise ValueError('空爪演练仅适用于放置')
+        if action in {'switch', 'switch_preview'}:
+            if part not in {'upper', 'lower'}:
+                raise ValueError('请选择开关上半部或下半部')
+        elif part is not None:
+            raise ValueError('开关区域仅适用于开关模式')
         run = f'{self.remote_root}/runs/gui/{job_id}'
         arguments = [f'{self.remote_root}/server/run_server.sh']
         if action in {'status', 'check'}:
@@ -220,6 +226,9 @@ class Console:
             arguments += [MAINTENANCE[action]]
         elif action == 'camera':
             arguments += ['camera', '--object', name.strip(), '--output', f'{run}/observation.npz']
+        elif action in {'switch', 'switch_preview'}:
+            arguments += ['switch', '--part', part, '--run-dir', run,
+                          '--execute' if action == 'switch' else '--plan-only']
         else:
             arguments += ['grab' if action.startswith('grab') else 'place']
             if action.startswith('grab'):
@@ -245,11 +254,11 @@ class Console:
             while len(job['logs'])>1 and sum(len(row['text'].encode()) for row in job['logs'])>256*1024:
                 job['logs'].pop(0)
 
-    def start(self, action, name='', *, acknowledge=False, empty_run=False):
+    def start(self, action, name='', *, acknowledge=False, empty_run=False, part=None):
         if not isinstance(empty_run, bool):
             raise ValueError('演练选项必须为布尔值')
         job_id = uuid.uuid4().hex
-        self.command(action, name, job_id, empty_run)
+        self.command(action, name, job_id, empty_run, part=part)
         if action in REQUIRES_ACK and acknowledge is not True:
             raise ValueError('实际动作需要现场确认')
         name = name.strip() if action in {'camera', 'grab', 'grab_preview'} else ''
@@ -257,13 +266,13 @@ class Console:
             if self.active is not None:
                 raise RuntimeError('已有任务正在运行，请等待结束或处理放置确认')
             self.maintain_history(reserve=True)
-            job = dict(id=job_id, action=action, name=name.strip(), empty_run=empty_run,
+            job = dict(id=job_id, action=action, name=name.strip(), empty_run=empty_run, part=part,
                 state='queued', phase='', started_at=time.time(), logs=[], images={}, result={}, error='')
             self.jobs.append(job)
             self.jobs = self.jobs[-30:]
             self.active = job
-            if action in MOTION:
-                self.show_trajectory(action, source='current', job_id=job_id, empty_run=empty_run)
+            if action in MOTION | {'switch_preview'}:
+                self.show_trajectory(action.removesuffix('_preview'), source='current', job_id=job_id, empty_run=empty_run)
             self.persist(job)
             threading.Thread(target=self._run, args=(job,), daemon=True).start()
             return copy.deepcopy(job)
@@ -305,40 +314,47 @@ class Console:
                         job['result'] = event['result']
                     elif kind == 'phase':
                         job['phase'] = event['name']
-                    elif kind == 'plan' and job['action'] in MOTION:
-                        if event['action'] != job['action']:
+                    elif kind == 'plan' and job['action'] in MOTION | {'switch_preview'}:
+                        action = job['action'].removesuffix('_preview')
+                        if event['action'] != action or (action == 'switch' and event['plan'].get('part') != job.get('part')):
                             raise ValueError('规划与当前任务不匹配')
-                        self.show_trajectory(job['action'], source='current', plan=event['plan'], job_id=job['id'],
+                        self.show_trajectory(action, source='current', plan=event['plan'], job_id=job['id'],
                             empty_run=job.get('empty_run', False))
                         job['plan_received'] = True
-                    elif kind == 'place_confirmation' and job['action'] == 'place':
+                    elif ((kind == 'place_confirmation' and job['action'] == 'place')
+                          or (kind == 'switch_confirmation' and job['action'] == 'switch')):
+                        if job['action'] == 'switch' and event['part'] != job.get('part'):
+                            raise ValueError('开关确认区域与当前任务不匹配')
                         remaining = float(event['remaining_s'])
                         if not 0 <= remaining <= 600:
                             raise ValueError('invalid confirmation lifetime')
                         job['confirmation'] = dict(event, expires_at=time.time() + remaining)
                         job['state'] = 'awaiting_confirmation'
                         self.persist(job)
-                if event.get('type') == 'place_confirmation':
+                if event.get('type') in {'place_confirmation', 'switch_confirmation'}:
                     self._sync_artifacts(job)
             except (ValueError, KeyError, TypeError) as error:
                 self.log(job, f'事件解析失败：{error}', 'error')
 
     def confirm(self, job_id, decision):
-        if decision not in {'PLACE', 'CANCEL'}:
+        if decision not in {'PLACE', 'PRESS', 'CANCEL'}:
             raise ValueError('确认值无效')
         with self.lock:
             job = self.active
             if job is None or job['id'] != job_id or job['state'] != 'awaiting_confirmation':
-                raise RuntimeError('该任务当前不在等待放置确认')
-            if decision == 'PLACE' and time.time() > job['confirmation']['expires_at']:
-                raise RuntimeError('桌面观测已过期，请取消并重新观测')
+                raise RuntimeError('该任务当前不在等待确认')
+            expected = 'PRESS' if job['action'] == 'switch' else 'PLACE'
+            if decision not in {expected, 'CANCEL'}:
+                raise ValueError('确认值与当前任务不匹配')
+            if decision != 'CANCEL' and time.time() > job['confirmation']['expires_at']:
+                raise RuntimeError('观测已过期，请取消并重新观测')
             if self.process is None or self.process.stdin is None:
                 raise RuntimeError('任务输入通道已断开')
             self.process.stdin.write((decision + '\n').encode())
             self.process.stdin.flush()
             job['state'] = 'running'
             job['cancel_requested'] = decision == 'CANCEL'
-            self.log(job, '已确认放置' if decision == 'PLACE' else '已取消放置，等待板端返回')
+            self.log(job, {'PLACE':'已确认放置', 'PRESS':'已确认按压', 'CANCEL':'已取消，等待板端返回'}[decision])
             self.persist(job)
 
     def _run(self, job):
@@ -354,7 +370,7 @@ class Console:
                 job['state'] = 'completed'
                 return
             self.ensure_link()
-            command = self.command(job['action'], job['name'], job['id'], job['empty_run'])
+            command = self.command(job['action'], job['name'], job['id'], job['empty_run'], part=job.get('part'))
             self.log(job, '任务已发送到 smalldog')
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, bufsize=0)
@@ -389,7 +405,7 @@ class Console:
                 last = (causes or lines or ['板端任务退出'])[-1]
                 reason = '设备正被另一任务占用' if code == 75 else f'{last[-400:]}（代码 {code}）'
                 raise RuntimeError(reason)
-            if job['action'] in {'camera', 'grab', 'place'}:
+            if job['action'] in OBSERVED:
                 self._sync_artifacts(job)
             with self.lock:
                 job['state'] = 'cancelled' if job.get('cancel_requested') else 'completed'
@@ -400,7 +416,7 @@ class Console:
         finally:
             if timer:
                 timer.cancel()
-            if process is not None and job['action'] in {'camera', 'grab', 'place'} and job['state'] == 'failed':
+            if process is not None and job['action'] in OBSERVED and job['state'] == 'failed':
                 self._sync_artifacts(job)
             if process is not None and process.poll() is not None:
                 process.stdin.close()
@@ -416,14 +432,14 @@ class Console:
                 self.active, self.process = None, None
 
     def _sync_artifacts(self, job):
-        if job['action'] not in {'camera', 'grab', 'place'}:
+        if job['action'] not in OBSERVED:
             return
         stem = 'table_observation' if job['action'] == 'place' else 'observation'
         directory = self.runs / job['id']
         directory.mkdir(parents=True, exist_ok=True)
         command = ['rsync', '-a', '-e', f'ssh -o BatchMode=yes -o ConnectTimeout=6 -o ControlMaster=no -o ControlPath={self.control_path}']
         for name in (f'{stem}.png', f'{stem}_mask.png', f'{stem}.npz', f'{stem}_raw.npz',
-                     'grab.json', 'place.json', 'result.json'):
+                     'grab.json', 'place.json', 'switch.json', 'result.json', 'after.png'):
             command.append('--include=' + name)
         command += ['--exclude=*', f'{self.host}:{self.remote_root}/runs/gui/{job["id"]}/', str(directory) + '/']
         try:
@@ -433,7 +449,7 @@ class Console:
             self._render_artifacts(directory, stem)
             with self.lock:
                 for key, name in [('rgb', f'{stem}.png'), ('mask', f'{stem}_mask.png'),
-                                  ('depth', 'depth.png'), ('overlay', 'overlay.png')]:
+                                  ('depth', 'depth.png'), ('overlay', 'overlay.png'), ('after', 'after.png')]:
                     path = directory / name
                     if path.is_file():
                         job['images'][key] = f'/artifacts/{job["id"]}/{name}?v={path.stat().st_mtime_ns}'
@@ -459,7 +475,29 @@ class Console:
             if 'mask' in scene:
                 rgb, mask = scene['rgb'].copy(), scene['mask'].astype(bool)
                 rgb[mask] = (.55 * rgb[mask] + .45 * np.array([255, 184, 50])).astype(np.uint8)
-                Image.fromarray(rgb).save(directory / 'overlay.png')
+                plan_path = directory / 'switch.json'
+                if plan_path.is_file():
+                    from PIL import ImageDraw
+                    plan = json.loads(plan_path.read_text())
+                    fx, fy, cx, cy = scene['intrinsics']
+                    yy, xx = np.indices(depth.shape)
+                    xyz = np.stack([(xx-cx)*depth/fx, (yy-cy)*depth/fy, depth, np.ones_like(depth)], axis=-1)
+                    base = (xyz @ scene['T_camera'].T)[..., :3]
+                    height = base @ np.asarray(plan['up_base'])
+                    middle = np.median(height[mask & valid])
+                    for upper, color in [(True, [255, 180, 40]), (False, [50, 170, 255])]:
+                        region = mask & valid & ((height >= middle) if upper else (height < middle))
+                        rgb[region] = (.4 * scene['rgb'][region] + .6 * np.asarray(color)).astype(np.uint8)
+                    image = Image.fromarray(rgb)
+                    camera_point = np.linalg.solve(scene['T_camera'], [*plan['press_point_base_m'], 1.])
+                    if camera_point[2] > 0:
+                        u, v = fx*camera_point[0]/camera_point[2]+cx, fy*camera_point[1]/camera_point[2]+cy
+                        draw = ImageDraw.Draw(image)
+                        draw.ellipse((u-7, v-7, u+7, v+7), outline='red', width=3)
+                        draw.text((u+10, v-10), 'PRESS ' + plan['part'].upper(), fill='red')
+                    image.save(directory / 'overlay.png')
+                else:
+                    Image.fromarray(rgb).save(directory / 'overlay.png')
 
     def snapshot(self):
         with self.lock:
@@ -576,7 +614,7 @@ def make_server(console, port=8610, bind='127.0.0.1', access_key=None):
                 data = json.loads(self.rfile.read(length))
                 if self.path == '/api/jobs':
                     job = console.start(data['action'], data.get('name', ''),
-                        acknowledge=data.get('acknowledge', False), empty_run=data.get('empty_run', False))
+                        acknowledge=data.get('acknowledge', False), empty_run=data.get('empty_run', False), part=data.get('part'))
                     self.send(202, {'job':job})
                 elif self.path == '/api/confirm':
                     console.confirm(data['job_id'], data['decision'])

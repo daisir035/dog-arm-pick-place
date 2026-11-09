@@ -26,10 +26,10 @@ def open_session():
 
 
 def run_plan(body, session):
-    import arm_only_plan_grasp, arm_only_plan_place
+    import arm_only_plan_grasp, arm_only_plan_place, arm_only_plan_switch
 
     meta, capture_bytes = unframe(body)
-    if meta.get('kind') not in ('grasp', 'place'):
+    if meta.get('kind') not in ('grasp', 'place', 'switch'):
         raise ValueError('unknown plan kind')
     with tempfile.TemporaryDirectory(prefix='openclawpi-plan-') as directory:
         directory = Path(directory)
@@ -38,6 +38,9 @@ def run_plan(body, session):
         with contextlib.redirect_stdout(io.StringIO()):
             if meta['kind'] == 'grasp':
                 plan = arm_only_plan_grasp.plan_capture(capture, output, session=session)
+            elif meta['kind'] == 'switch':
+                plan = arm_only_plan_switch.plan_capture(capture, output, session=session,
+                    part=meta['part'], settings=meta['switch_settings'], age_s=float(meta['age_s']))
             else:
                 grasp = directory / 'grasp.json'
                 grasp.write_text(json.dumps(meta['grasp_plan']))

@@ -48,7 +48,7 @@ def ready(url=None):
     request(url or os.environ.get('DOG_PIPER_PLAN_URL', DEFAULT_URL), '/ready', timeout=10.)
 
 
-def plan(kind, capture, output, *, grasp_plan=None, empty_run=False):
+def plan(kind, capture, output, *, grasp_plan=None, empty_run=False, part=None, switch_settings=None):
     url = os.environ.get('DOG_PIPER_PLAN_URL', DEFAULT_URL)
     from arm_only_events import emit
     capture, output = Path(capture), Path(output)
@@ -58,15 +58,25 @@ def plan(kind, capture, output, *, grasp_plan=None, empty_run=False):
     with np.load(capture, allow_pickle=False) as scene:
         captured_at = float(scene['captured_at'])
     meta = dict(kind=kind, empty_run=empty_run, age_s=time.time() - captured_at)
+    if kind == 'switch':
+        from arm_only_switch_contract import validate_settings
+        validate_settings(switch_settings)
+        if part not in ('upper', 'lower'):
+            raise ValueError('switch part must be upper or lower')
+        meta.update(part=part, switch_settings=switch_settings)
     if kind == 'place':
         meta['grasp_plan'] = json.loads(Path(grasp_plan).read_text())
     emit('phase', name='plan_remote')
     started = time.monotonic()
     response = request(url, '/plan', frame(meta, payload))
     result = response['plan']
-    expected = 'fresh_named_sam3_rgbd' if kind == 'grasp' else 'fresh_depth_table_rgbd'
+    expected = {'grasp': 'fresh_named_sam3_rgbd', 'place': 'fresh_depth_table_rgbd',
+                'switch': 'fresh_sam3_switch_rgbd'}[kind]
     if result.get('source') != expected or float(result.get('captured_at', 0)) != captured_at:
         raise RuntimeError('planner returned a plan for another observation')
+    if kind == 'switch':
+        from arm_only_switch_contract import validate_switch_plan
+        validate_switch_plan(result, switch_settings, part)
     result['capture_path'] = str(capture.resolve())
     result['planned_on'] = 'pc'
     if kind == 'place':
@@ -76,7 +86,7 @@ def plan(kind, capture, output, *, grasp_plan=None, empty_run=False):
     output.with_name(output.stem + '_timing.json').write_text(json.dumps(
         dict(response.get('timing', {}), round_trip_s=elapsed), indent=2))
     print(f'PC plan: {elapsed:.3f}s round trip, {len(payload)} bytes, search={result.get("grasp_search", result.get("table_analysis"))}', flush=True)
-    emit('plan', action='grab' if kind == 'grasp' else 'place', plan=result)
+    emit('plan', action='grab' if kind == 'grasp' else kind, plan=result)
 
 
 def validate_place_plan(plan, max_age=120.):

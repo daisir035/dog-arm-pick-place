@@ -30,8 +30,10 @@ def matrix(value, name):
 
 
 def build_trajectory(action, profile, plan=None, *, source='workflow', job_id=None, empty_run=False):
-    if action not in {'grab', 'place'} or source not in {'workflow', 'historical', 'current'}:
+    if action not in {'grab', 'place', 'switch'} or source not in {'workflow', 'historical', 'current'}:
         raise ValueError('invalid trajectory source or action')
+    if action == 'switch':
+        return switch_trajectory(plan, source=source, job_id=job_id)
     if plan is None and source == 'historical':
         raise ValueError('historical replay requires a saved plan')
     opening, held = .06, .03
@@ -105,6 +107,38 @@ def build_trajectory(action, profile, plan=None, *, source='workflow', job_id=No
             ('目标段来自规划，观察段为流程参考。' if plan else '仅显示观察与返回动作，目标段等待现场规划。') +
             '关节插值回放，非实测轨迹；机身为固定参考姿态。',
         execution_ready=False, empty_run=empty_run, keyframes=frames, geometry=geometry,
+        duration_s=sum(f['duration_s'] for f in frames))
+
+
+def switch_trajectory(plan, *, source, job_id):
+    from arm_only_switch_contract import validate_switch_plan
+    frames, geometry = [], {}
+    def add(phase, q, label, duration=1.):
+        frames.append(dict(phase=phase, label=label, joints_rad=vector(q, 6, phase),
+            gripper_m=0., carrying=False, duration_s=duration, kind='planned'))
+    if plan is None:
+        if source == 'historical':
+            raise ValueError('switch replay requires a saved plan')
+        add('await_plan', [0.] * 6, '等待读取当前姿态与开关规划', 0.)
+        add('await_plan', [0.] * 6, '等待读取当前姿态与开关规划', 1.)
+    else:
+        validate_switch_plan(plan, plan['settings'], plan['part'], now=float(plan['captured_at']))
+        observe, path = plan['observation_joints_rad'], plan['press_path_joints_rad']
+        add('observe', observe, '本次实际观察位', 0.)
+        add('switch_approach', path[0], '接近所选开关区域', 3.)
+        for q in path[1:]:
+            add('switch_press', q, '按压' + ('上半部' if plan['part'] == 'upper' else '下半部'), .25)
+        for q in path[-2::-1]:
+            add('switch_retreat', q, '撤离开关', .25)
+        add('switch_observation', observe, '返回本次观察位', 3.)
+        geometry = {key:plan[key] for key in ('press_point_base_m', 'normal_base', 'up_base', 'part', 'settings', 'safe_radius_m')}
+    half = ('上半部' if plan['part'] == 'upper' else '下半部') if plan else '等待选区规划'
+    return dict(action='switch', source=source, job_id=job_id, title=f'开关按压 · {half}',
+        notice=('历史规划，仅供回放。' if source == 'historical' else '') +
+            ('未标定，仅供预览。' if plan and not plan['settings']['calibrated'] else '') +
+            '按一次后撤回本次观察位；不预设上下对应亮灭。回放不表示实机或灯状态已验证。' +
+            ('当前姿态尚未读取，模型为占位示意。' if plan is None else ''),
+        execution_ready=False, empty_run=False, keyframes=frames, geometry=geometry,
         duration_s=sum(f['duration_s'] for f in frames))
 
 

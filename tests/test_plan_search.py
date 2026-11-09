@@ -288,6 +288,28 @@ class LinkTests(Fixture):
             client.plan('place', directory / 'table.npz', directory / 'place.json', grasp_plan=directory / 'grab.json')
             self.assertEqual(json.loads((directory / 'place.json').read_text())['planned_on'], 'pc')
 
+    def test_remote_switch_plan_preserves_part_and_board_calibration(self):
+        from test_switch_press import rocker
+        from arm_only_switch_contract import load_settings, validate_switch_plan
+        scene = rocker()
+        scene['T_camera'] = np.array([[0., 0., 1., -.06], [-1., 0., 0., 0.],
+                                     [0., -1., 0., .42], [0., 0., 0., 1.]])
+        scene['joints_rad'] = np.deg2rad([0, 60, -60, 0, 0, 0])
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, DOG_PIPER_PLAN_URL=self.url):
+            directory = Path(directory)
+            capture, output = directory / 'switch.npz', directory / 'switch.json'
+            np.savez_compressed(capture, **scene)
+            settings = load_settings()
+            client.plan('switch', capture, output, part='lower', switch_settings=settings)
+            plan = json.loads(output.read_text())
+            validate_switch_plan(plan, settings, 'lower')
+            self.assertLess(plan['press_point_base_m'][2], .41)
+            with patch.object(client, 'request', return_value=dict(protocol=protocol.PROTOCOL, plan=dict(plan, part='upper'))):
+                output.unlink()
+                with self.assertRaisesRegex(ValueError, 'selected part'):
+                    client.plan('switch', capture, output, part='lower', switch_settings=settings)
+                self.assertFalse(output.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -10,3 +10,5 @@
 .login-error{color:#b42318}
 @media (max-width:440px){.login-card{margin:6vh 16px;padding:24px 0}}
 .open-viewer{align-self:center;font-size:10px;color:var(--blue)}
+
+.switch-parts{display:flex;gap:14px;border:1px solid var(--rule);border-radius:6px;margin:12px 0;padding:9px}.switch-parts legend{font-size:11px;color:var(--muted)}.switch-parts label{font-size:12px;cursor:pointer}.switch-parts input{accent-color:var(--blue)}

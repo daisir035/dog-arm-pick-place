@@ -24,6 +24,35 @@ class ConsoleTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_switch_commands_preserve_part_and_preview_never_executes(self):
+        for action in ('switch', 'switch_preview'):
+            command = shlex.split(self.console.command(action, '', 'a' * 32, part='lower')[-1])
+            self.assertEqual(command[command.index('--part') + 1], 'lower')
+            self.assertEqual('--execute' in command, action == 'switch')
+            self.assertEqual('--plan-only' in command, action == 'switch_preview')
+        with self.assertRaises(ValueError):
+            self.console.command('switch', '', 'a' * 32, part='middle')
+        with self.assertRaisesRegex(ValueError, '现场确认'):
+            self.console.start('switch', part='upper')
+
+    def test_switch_confirmation_cannot_be_used_for_placement(self):
+        job = dict(id='a' * 32, action='switch', part='lower', state='running', logs=[], images={})
+        self.console.active = job
+        self.console.jobs.append(job)
+        event = dict(type='switch_confirmation', part='lower', remaining_s=20.,
+                     point=[.4, 0, .3], press_depth_m=.003)
+        with patch.object(self.console, '_sync_artifacts'):
+            self.console.consume(job, 'OPENCLAW_EVENT ' + json.dumps(event))
+        self.assertEqual(job['state'], 'awaiting_confirmation')
+        stream = io.BytesIO()
+        self.console.process = type('Process', (), {'stdin': stream})()
+        with self.assertRaises(ValueError):
+            self.console.confirm(job['id'], 'PLACE')
+        self.console.confirm(job['id'], 'PRESS')
+        self.assertEqual(stream.getvalue(), b'PRESS\n')
+        with self.assertRaises(RuntimeError):
+            self.console.confirm(job['id'], 'PRESS')
+
     def test_command_allowlist_and_target_stays_one_quoted_argument(self):
         name = 'red cube; $(touch /tmp/nope)'
         command = self.console.command('camera', name, 'a' * 32)

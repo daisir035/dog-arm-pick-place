@@ -60,13 +60,15 @@ def wait_for_joints(robot, target, timeout=30.0):
     raise TimeoutError(f"joint target not reached: target={target}, actual={actual}")
 
 
-def follow_joint_segment(robot, start, target, timeout=40.0):
+def follow_joint_segment(robot, start, target, timeout=40.0, *, tolerance_degrees=.5, monitor=None):
     """Use native smooth MoveJ; record reference deviation for diagnostics only.
 
     Native joint progress need not follow the sampled straight joint line.
     Communication, finite feedback, start agreement and timeout remain checked.
     """
     start, target = np.asarray(start, dtype=float), np.asarray(target, dtype=float)
+    if not np.isfinite(tolerance_degrees) or not 0 < tolerance_degrees <= .5:
+        raise ValueError('joint tolerance must be between zero and .5 degrees')
     if start.shape != (6,) or target.shape != (6,) or not np.isfinite([start, target]).all():
         raise ValueError("six finite start and target joints required")
     actual = robot.get_joint_angles()
@@ -88,6 +90,8 @@ def follow_joint_segment(robot, start, target, timeout=40.0):
         while stable < 3:
             if time.monotonic() >= deadline or not robot.is_ok():
                 raise RuntimeError("native MoveJ timed out or lost arm communication")
+            if monitor is not None:
+                monitor()
             # Refresh one unchanged endpoint, as in the successful real-arm run.
             # Configure the mode once instead of resending it on every refresh.
             robot.move_j(target.tolist())
@@ -102,7 +106,7 @@ def follow_joint_segment(robot, start, target, timeout=40.0):
             deviation = float(np.max(np.abs(measured - (start + progress * delta))))
             maximum_deviation = max(maximum_deviation, deviation)
             error = float(np.max(np.abs(measured - target)))
-            stable = stable + 1 if error <= np.deg2rad(.5) else 0
+            stable = stable + 1 if error <= np.deg2rad(tolerance_degrees) else 0
             time.sleep(.1)
         print(f"MoveJ complete: {time.monotonic() - begun:.2f}s, max_reference_deviation={np.rad2deg(maximum_deviation):.3f}deg", flush=True)
         return last_actual.tolist()

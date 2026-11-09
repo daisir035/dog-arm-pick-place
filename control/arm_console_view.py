@@ -53,7 +53,8 @@ def main():
     def tcp(q):
         model.update_cfg(dict(zip(PROFILES['joint_names'], q)))
         matrix = model.get_transform('piper_flange_link', 'piper_base_link').copy()
-        matrix[:3,3] += matrix[:3,:3] @ [0,0,.1358]
+        tip = data['geometry']['settings']['tool_tip_flange_m'] if data and data['action'] == 'switch' and data['geometry'] else [0,0,.1358]
+        matrix[:3,3] += matrix[:3,:3] @ tip
         return matrix
 
     @server.on_client_connect
@@ -95,7 +96,7 @@ def main():
                 data, revision = incoming, incoming['revision']
                 playing.value = False
                 seek.max = data['duration_s']
-                jump.options = tuple(f['label'] for f in data['keyframes'])
+                jump.options = tuple(dict.fromkeys(f['label'] for f in data['keyframes']))
                 jump.value = jump.options[0]
                 seek.value = min(4., seek.max)
                 heading.content = f'### {data["title"]}\n{data["notice"]}'
@@ -108,17 +109,30 @@ def main():
                     model.update_cfg({'piper_gripper':.04})
                     root.position = (0,0,floor_height(model))
                     previous_frame = data['keyframes'][0]
-                    for frame in data['keyframes'][1:]:
+                    for index, frame in enumerate(data['keyframes'][1:]):
                         points = np.array([tcp((1-u)*np.array(previous_frame['joints_rad']) + u*np.array(frame['joints_rad']))[:3,3]
                                            for u in np.linspace(0,1,18)])
-                        handles.append(server.scene.add_line_segments('/robot/arm_base/path_'+frame['phase'],
+                        handles.append(server.scene.add_line_segments(f'/robot/arm_base/path_{index}_'+frame['phase'],
                             points=np.stack([points[:-1],points[1:]],axis=1),
                             colors=(230,145,39) if frame['kind']=='planned' else (65,121,213),
                             thickness=2., thickness_units='screen'))
                         previous_frame = frame
                     geometry = data['geometry']
                     object_handle = binding = initial_object = None
-                    if geometry:
+                    if geometry and data['action'] == 'switch':
+                        normal, up = np.asarray(geometry['normal_base']), np.asarray(geometry['up_base'])
+                        orientation = np.column_stack([np.cross(up, normal), up, normal])
+                        position = geometry['press_point_base_m']
+                        radius = geometry['safe_radius_m']
+                        handles.append(server.scene.add_box('/robot/arm_base/switch_contact',
+                            dimensions=(2*radius, 2*radius, .002), position=position,
+                            wxyz=np.roll(Rotation.from_matrix(orientation).as_quat(), 1), color=(230,145,39)))
+                        handles.append(server.scene.add_frame('/robot/arm_base/switch_normal',
+                            position=position, wxyz=np.roll(Rotation.from_matrix(orientation).as_quat(), 1),
+                            axes_length=.04, axes_radius=.001))
+                        handles.append(server.scene.add_label('/robot/arm_base/switch_label',
+                            '按上半部' if geometry['part'] == 'upper' else '按下半部', position=position))
+                    elif geometry:
                         extent = np.array(geometry['object_extent_base_m'])
                         initial_object = np.eye(4)
                         if data['action'] == 'grab':

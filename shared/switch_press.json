@@ -1,0 +1,7 @@
+{
+  "calibrated": false,
+  "tool_tip_flange_m": [0.0, 0.0, 0.1455],
+  "contact_radius_m": 0.008,
+  "press_depth_m": 0.003,
+  "standoff_m": 0.04
+}

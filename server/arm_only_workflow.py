@@ -97,12 +97,29 @@ def carry_transition(start, stages, grip_limits=(.003, .095), *, empty_run=False
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("grab", "place"))
+    parser.add_argument("action", choices=("grab", "place", "switch"))
+    parser.add_argument("--part", choices=("upper", "lower"), help="switch only: select rocker half")
+    parser.add_argument("--plan-only", action="store_true", help="switch only: fresh observation and planning without motion")
     parser.add_argument("--object", help="required for grab; SAM3 name such as 'red cube'")
     parser.add_argument("--run-dir", type=Path, help="save this grasp observation, plan and result here")
     parser.add_argument("--empty-run", action="store_true", help="place only: rehearse without an object")
     parser.add_argument("--execute", action="store_true", help="command real hardware")
     args = parser.parse_args()
+    if args.action == 'switch':
+        if args.part is None or args.object is not None or args.empty_run or (args.plan_only and args.execute):
+            parser.error('switch requires --part upper/lower; --object, --empty-run and plan-only execution are invalid')
+        if not args.execute and not args.plan_only:
+            print(json.dumps(dict(action='switch', part=args.part, hardware_connected=False,
+                phases=['current_pose', 'fresh_RGB_D', 'SAM3_rocker', 'switch_plan', 'confirm_PRESS',
+                        'approach', 'press_once', 'retreat', 'current_pose', 'after_image'])))
+            return
+        from arm_only_switch import run_switch
+        check_services(segmentation=True)
+        run_dir = args.run_dir or RUNS / (time.strftime('%Y%m%d_%H%M%S') + '_switch_' + uuid.uuid4().hex[:8])
+        run_switch(args.part, run_dir, execute=args.execute)
+        return
+    if args.part is not None or args.plan_only:
+        parser.error('--part and --plan-only are switch arguments')
     if args.empty_run and args.action != "place":
         parser.error("--empty-run is only supported for place")
     if args.action == "grab" and (not args.object or not args.object.strip()):

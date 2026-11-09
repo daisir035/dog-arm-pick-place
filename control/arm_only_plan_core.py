@@ -46,7 +46,7 @@ class ArmChain:
         linear = [np.cross(a, end - o) for a, o in zip(axes, origins)]
         return transform, np.vstack((np.array(linear).T, np.array(axes).T))
 
-    def solve(self, rotation, position, seeds, *, iterations=60):
+    def solve(self, rotation, position, seeds, *, iterations=60, position_tolerance=.001, angle_tolerance=.01):
         """Damped least squares; returns limit-respecting joints or None."""
         for seed in seeds:
             q = np.clip(seed, self.lower, self.upper)
@@ -54,7 +54,7 @@ class ArmChain:
                 actual, jacobian = self.forward(q, jacobian=True)
                 error = np.r_[position - actual[:3, 3],
                               Rotation.from_matrix(rotation @ actual[:3, :3].T).as_rotvec()]
-                if np.linalg.norm(error[:3]) <= .001 and np.linalg.norm(error[3:]) <= .01:
+                if np.linalg.norm(error[:3]) <= position_tolerance and np.linalg.norm(error[3:]) <= angle_tolerance:
                     return q
                 step = jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + 1e-3 * np.eye(6), error)
                 q = np.clip(q + np.clip(step, -.25, .25), self.lower, self.upper)

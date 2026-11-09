@@ -15,7 +15,7 @@ SERVER="$ROOT_DIR/server"
 RUNS="$ROOT_DIR/runs"
 
 NEEDS_LOCK=false
-case "${1:-}" in camera|status|check|gc|enable|home|can-reset) NEEDS_LOCK=true ;; esac
+case "${1:-}" in camera|switch|status|check|gc|enable|home|can-reset) NEEDS_LOCK=true ;; esac
 for argument in "$@"; do
   if [[ "$argument" == --execute ]]; then NEEDS_LOCK=true; fi
 done
