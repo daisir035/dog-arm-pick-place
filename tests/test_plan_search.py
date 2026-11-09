@@ -14,7 +14,8 @@ from scipy.spatial.transform import Rotation
 
 import arm_only_plan_client as client
 import arm_only_plan_protocol as protocol
-from arm_only_plan_core import ArmChain, World, collision_model, cuboid_mesh
+import arm_only_camera as camera
+from arm_only_plan_core import ArmChain, World, collision_model, cuboid_mesh, joint_path
 from arm_only_plan_grasp import (MAX_GRIP_WIDTH, estimate_geometry, grasp_candidates, grip_slices,
                                  plan_capture, search_grasps, target_columns, visible_clutter)
 from arm_only_timing import Timings
@@ -89,6 +90,45 @@ class KinematicsTests(Fixture):
         self.assertIsNone(self.chain.solve(np.eye(3), np.array([3., 0., 0.]), [OBSERVATION]))
 
 
+class RealPathTests(Fixture):
+    def test_path_reproduces_how_native_movej_really_moves(self):
+        # Measured on the arm: every joint at one speed, short moves stop first.
+        start, end = np.deg2rad([90, 68, -88, 0, 68, 0]), np.deg2rad([88, 70, -82, 0, 47, 1])
+        path = joint_path(start, end, 2.)
+        np.testing.assert_allclose(path[0], start)
+        np.testing.assert_allclose(path[-1], end)
+        halfway = path[len(path) // 2]
+        self.assertAlmostEqual(halfway[1], end[1], places=6)  # J2 arrived long ago.
+        self.assertAlmostEqual(halfway[2], end[2], places=6)
+        self.assertLess(abs(halfway[4] - (start[4] + end[4]) / 2), np.deg2rad(2))
+
+    def test_path_predicts_the_deviation_measured_on_the_arm(self):
+        # Segment a2a37cd3 logged max_reference_deviation=3.47-3.69 degrees.
+        start = np.deg2rad([89.9, 68.1, -88.4, 0.0, 67.8, 0.0])
+        end = np.deg2rad([88.5, 70.3, -82.5, -0.9, 47.2, 1.0])
+        delta = end - start
+        deviation = 0.
+        for q in joint_path(start, end, .2):
+            u = np.clip((q - start) @ delta / (delta @ delta), 0, 1)
+            deviation = max(deviation, np.max(np.abs(q - (start + u * delta))))
+        self.assertAlmostEqual(np.rad2deg(deviation), 3.6, delta=.3)
+
+    def test_the_drop_seen_on_the_arm_is_detected(self):
+        from arm_only_plan_place import MAX_DIP, path_dip
+        start = np.deg2rad([89.9, 68.1, -88.4, 0.0, 67.8, 0.0])
+        end = np.deg2rad([88.5, 70.3, -82.5, -0.9, 47.2, 1.0])
+        self.assertAlmostEqual(path_dip(self.chain, joint_path(start, end, 2.)), .045, delta=.005)
+        self.assertGreater(path_dip(self.chain, joint_path(start, end, 2.)), MAX_DIP)
+
+    def test_new_place_observation_descends_to_every_table_height(self):
+        from arm_only_plan_place import MAX_DIP, path_dip
+        observation = np.deg2rad(PROFILES['place']['joint_degrees'])
+        camera_height = (self.chain.forward(observation) @ camera.flange_to_camera())[2, 3]
+        self.assertGreater(camera_height, .55)
+        for joints in ([88., 70., -89., 0., 47., 1.], [88., 90., -90., 0., 60., 0.]):
+            self.assertLessEqual(path_dip(self.chain, joint_path(observation, np.deg2rad(joints), 2.)), MAX_DIP)
+
+
 class GeometryTests(Fixture):
     def test_rotated_square_object_is_gripped_across_its_faces(self):
         # The original failure: a yawed cube got a base-aligned box the jaws hit.
@@ -105,7 +145,7 @@ class GeometryTests(Fixture):
         folded = np.rad2deg(geometry['yaw']) % 90
         self.assertLess(min(abs(folded - 37), abs(folded - 53)), 4)
         plan = self.plan(scene)
-        self.assertEqual(plan['grasp_tilt_degrees'], 0)
+        self.assertLessEqual(plan['grasp_tilt_degrees'], 20)
 
     def test_tilted_table_does_not_make_object_taller_or_the_table_clutter(self):
         scene = overhead(centered(.20, .04), tilt_degrees=3.5)

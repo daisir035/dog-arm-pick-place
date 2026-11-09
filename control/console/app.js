@@ -4,7 +4,7 @@ const token = document.querySelector('meta[name="csrf-token"]').content;
 const names = {status:'设备状态',check:'识别链路检查',camera:'拍摄并识别',grab_preview:'抓取流程预览',place_preview:'放置流程预览',grab:'实际抓取',place:'实际放置',enable:'使能机械臂',can_reset:'重置 CAN',home:'机械臂回零点'};
 const states = {queued:'准备中',running:'运行中',awaiting_confirmation:'等待确认',completed:'任务结束',failed:'任务失败',cancelled:'已取消',interrupted:'状态待核对'};
 const phases = {sam3_ready:'识别模型就绪检查',rgbd_capture:'采集同步 RGB-D',sam3_segment:'SAM3 分割',arm_before:'读取观察前反馈',arm_after:'核对观察后反馈',save_raw:'保存原始观测',save_observation:'保存识别观测',table_support_candidates:'筛选桌面支撑区',model_load:'加载运动学模型',collision_model_load:'加载碰撞模型',place_ik:'放置逆解',place_collision_checks:'放置碰撞检查',grasp_geometry:'计算抓取几何',grasp_ik:'抓取逆解',grasp_collision_checks:'抓取碰撞检查'};
-Object.assign(phases,{plan_remote:'本机规划',move_home:'执行：回零位',move_raise:'执行：先抬臂',move_turn_j1:'执行：转到观察侧',move_untwist_j1:'执行：J1 归正',move_grasp:'执行：接近目标',move_retract:'执行：返回观察位',move_release_point:'执行：到释放位',move_observation:'执行：回到观察位'});
+Object.assign(phases,{plan_remote:'本机规划',move_home:'执行：回零位',move_raise:'执行：先抬臂',move_turn_j1:'执行：转到观察侧',move_untwist_j1:'执行：J1 归正',move_grasp:'执行：接近目标',move_retract:'执行：返回观察位',move_release_point:'执行：到释放位',move_place_observation:'执行：到放置观察位',move_observation:'执行：回到观察位'});
 let state = null, view = 'overlay', dispatching = false, lastLogs = '', toastTimer;
 const clock = new Intl.DateTimeFormat('zh-CN',{timeZone:'America/Los_Angeles',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 const timeText = seconds => clock.format(new Date(seconds * 1000));

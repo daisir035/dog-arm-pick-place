@@ -150,7 +150,7 @@ class World:
         return np.asarray(link[4]), Rotation.from_quat(link[5]).as_matrix()
 
     def check(self, name, q, half_width, *, carried=None, table_margin=.008, finger_margin=.003,
-              carried_tolerance=.012):
+              carried_tolerance=.012, carried_clearance=None):
         """Raise on a collision. `carried` is (offset, rotation) relative to the flange."""
         p, client, arm = self.p, self.client, self.arm
         position, rotation = self.pose(q, half_width)
@@ -175,6 +175,8 @@ class World:
             raise RuntimeError(f"{name}: carried object hits arm")
         if any(c[8] < -carried_tolerance for c in p.getClosestPoints(self.carried, self.table, 0, physicsClientId=client)):
             raise RuntimeError(f"{name}: carried object hits support")
+        if carried_clearance is not None and p.getClosestPoints(self.carried, self.table, carried_clearance, physicsClientId=client):
+            raise RuntimeError(f"{name}: carried object too close to support")
 
 
 def plane_rotation(normal):
@@ -185,6 +187,14 @@ def plane_rotation(normal):
 
 
 def joint_path(start, end, step_degrees):
+    """The path native MoveJ really takes, not a straight line in joint space.
+
+    Every joint runs at the same angular speed and stops when it arrives, so
+    short moves finish first. This reproduced the measured deviation of 14 real
+    segments to 0.26 degrees; a straight line misses dips of several centimetres.
+    """
     start, end = np.asarray(start, dtype=float), np.asarray(end, dtype=float)
-    count = max(4, int(np.ceil(np.max(np.abs(end - start)) / np.deg2rad(step_degrees))) + 1)
-    return [(1 - u) * start + u * end for u in np.linspace(0, 1, count)]
+    delta = end - start
+    travel = float(np.max(np.abs(delta)))
+    count = max(4, int(np.ceil(travel / np.deg2rad(step_degrees))) + 1)
+    return [start + np.sign(delta) * np.minimum(np.abs(delta), t) for t in np.linspace(0, travel, count)]

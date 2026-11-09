@@ -114,7 +114,7 @@ def main():
     if not args.execute:
         phases = (["home", "raise", "grab_observation", "fresh_RGB_D", "SAM3_named_object", "grasp_search", "grasp",
                    "grab_observation", "untwist_j1", "home_holding"] if args.action == "grab" else
-                  ["verify_home_and_grip", "raise", "place_observation", "fresh_RGB_D", "depth_support_plane",
+                  ["verify_home_and_grip", "place_observation", "fresh_RGB_D", "depth_support_plane",
                    "release_search", "confirm_PLACE", "release", "place_observation",
                    "untwist_j1", "home"])
         print(json.dumps({"action": args.action, "object": args.object, "phases": phases,
@@ -167,8 +167,6 @@ def main():
         limits = (grasp["grip_min_width_m"], grasp["grip_max_width_m"])
         profile = json.loads((HERE.parent / "shared/observation_poses.json").read_text())
         observe = np.deg2rad(profile["place"]["joint_degrees"])
-        raised = observe.copy()
-        raised[0] = 0
         transition_options = {"empty_run": True} if args.empty_run else {}
         if args.empty_run:
             print("EMPTY_RUN: no object; rehearsing placement with recorded object geometry", flush=True)
@@ -179,7 +177,7 @@ def main():
             carry_transition(home, [], limits, **transition_options)
             state["status"] = "place_transition"
             state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2))
-            carry_transition(home, [("raise", raised), ("turn_j1", observe)], limits, **transition_options)
+            carry_transition(home, [("place_observation", observe)], limits, **transition_options)
             state["status"] = "place_observing"
             state["place_observation_joints_rad"] = observe.tolist()
             state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2))

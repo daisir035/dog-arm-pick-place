@@ -26,7 +26,7 @@ def main():
     if server.get_port() != args.port:
         server.stop()
         raise RuntimeError(f'三维预览端口 {args.port} 已被占用，拒绝切换到其他端口')
-    server.gui.configure_theme(control_width='small',
+    server.gui.configure_theme(control_width='small', control_layout='collapsible',
         dark_mode=False, show_logo=False, show_share_button=False, brand_color=(36,95,218))
     server.gui.main_panel.dock_right()
     server.gui.main_panel.set_width(230)
@@ -59,8 +59,8 @@ def main():
     @server.on_client_connect
     def connect(client):
         client.camera.fov = .8
-        client.camera.position = (1.15, 1.3, 1.35)
-        client.camera.look_at = (0, 0, .5)
+        client.camera.position = (1.35, 1.5, 1.2)
+        client.camera.look_at = (0, 0, .42)
         client.camera.up_direction = (0,0,1)
 
     @replay.on_click

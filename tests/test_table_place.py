@@ -224,7 +224,7 @@ class TablePlaceTests(unittest.TestCase):
                     if held:
                         self.assertEqual(transition.call_args_list[0].args[1], [])
                         self.assertEqual([name for name, _ in transition.call_args_list[1].args[1]],
-                                         ['raise', 'turn_j1'])
+                                         ['place_observation'])
                         capture.assert_called_once()
                         self.assertEqual(json.loads(state_path.read_text())['status'], 'place_observing')
                     else:

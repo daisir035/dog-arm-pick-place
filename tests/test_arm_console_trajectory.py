@@ -25,6 +25,12 @@ def plan(action):
 
 
 class TrajectoryTests(unittest.TestCase):
+    def test_place_goes_to_observation_in_one_move(self):
+        phases = [s['phase'] for s in build_trajectory('place', PROFILE, plan('place'), source='historical')['keyframes']]
+        self.assertNotIn('raise_arm', phases)
+        self.assertLess(phases.index('observe'), phases.index('release'))
+        self.assertIn('raise_arm', [s['phase'] for s in build_trajectory('grab', PROFILE)['keyframes']])
+
     def test_workflow_preview_does_not_invent_a_target_segment(self):
         view = build_trajectory('grab', PROFILE)
         phases = [s['phase'] for s in view['keyframes']]

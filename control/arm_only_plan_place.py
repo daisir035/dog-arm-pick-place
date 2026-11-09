@@ -20,6 +20,8 @@ from arm_only_plan_core import ArmChain, TCP_OFFSET, World, collision_model, joi
 from arm_only_plan_grasp import scene_points
 
 RELEASE_CLEARANCE = .04
+CARRY_CLEARANCE = .02   # Held object to table on the way to the release pose.
+MAX_DIP = .01           # How far the arm may sink below the release height en route.
 TILTS_DEGREES = (0, 15, 30, 45, 60, 75)
 MAX_TABLE_TILT_DEGREES = 10.
 MAX_OPENING = .07
@@ -117,7 +119,16 @@ def release_poses(chain, observation, point, normal, extents, attachment):
                                tilt_degrees=float(tilt), tcp=tcp)
 
 
-def check_release(world, observation, release, carried, held, opening):
+def path_dip(chain, path):
+    """How far the tool sinks below where this path ends; the operator sees this as a drop."""
+    heights = [(chain.forward(q) @ [0, 0, TCP_OFFSET, 1])[2] for q in path]
+    return float(heights[-1] - min(heights))
+
+
+def check_release(world, chain, observation, release, carried, held, opening):
+    approach = joint_path(observation, release, 2.)
+    if path_dip(chain, approach) > MAX_DIP:
+        raise RuntimeError("observe_release: arm would dip below the release height")
     untwisted = observation.copy()
     untwisted[0] = 0
     phases = (("observe_release", observation, release, 2., True), ("released_retreat", release, observation, 2., False),
@@ -126,7 +137,8 @@ def check_release(world, observation, release, carried, held, opening):
     for name, start, end, step, carrying in phases:
         path = joint_path(start, end, step)
         for q in reversed(path) if name == "observe_release" else path:
-            world.check(name, q, held / 2 if carrying else opening / 2, carried=carried if carrying else None)
+            world.check(name, q, held / 2 if carrying else opening / 2, carried=carried if carrying else None,
+                        carried_clearance=CARRY_CLEARANCE if carrying else None)
         checks.append(dict(phase=name, samples=len(path)))
     return checks
 
@@ -187,7 +199,7 @@ def plan_capture(capture, grasp_path, output, *, empty_run=False, session=None, 
                         reachable += 1
                         started = time.perf_counter()
                         try:
-                            checks = check_release(world, observation, release, attachment, held, opening)
+                            checks = check_release(world, chain, observation, release, attachment, held, opening)
                             solved = point, release, pose, checks
                         except RuntimeError as error:
                             reasons[str(error)] += 1

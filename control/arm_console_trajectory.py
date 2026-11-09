@@ -75,7 +75,8 @@ def build_trajectory(action, profile, plan=None, *, source='workflow', job_id=No
     home = [0.] * 6
     raised = [0., *observation[1:]]
     add('home', home, 0.)
-    add('raise_arm', raised)
+    if action == 'grab':
+        add('raise_arm', raised)
     add('observe', observation)
     add('perceive', observation, 1.)
     if plan is None:

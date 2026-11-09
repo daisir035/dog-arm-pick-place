@@ -42,6 +42,8 @@ scripts/control.sh gui
 
 打开 `http://<控制端IP>:8610/`，依次点“启动 SAM3 服务”、“重置 can1”、“使能机械臂”，勾选现场确认后下发流程。
 
+板端或 PC 重启后的恢复步骤见 [重启后如何启动](docs/OPERATIONS.md#重启后如何启动)。
+
 | 文档 | 内容 |
 |---|---|
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | 环境要求、部署步骤、升级、回滚 |
