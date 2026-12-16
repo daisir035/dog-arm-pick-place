@@ -50,6 +50,14 @@
       "status": "model_derived_not_hardware_validated"
     }
   },
+  "switch": {
+    "joint_degrees": [80.05355, 69.50079, -114.26887, 4.02534, -3.03644, -11.35498],
+    "wall_distance_m": 0.30,
+    "switch_height_ground_m": 1.4,
+    "camera_position_base_m": [-0.02457, 0.12809, 0.76989],
+    "optical_up_angle_degrees": 30.37,
+    "status": "model_derived_not_hardware_validated"
+  },
   "place": {
     "joint_degrees": [
       90.0,

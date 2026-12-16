@@ -1,6 +1,4 @@
 """Split SAM3 transport tests: lossless RGB, correlated masks, no hardware."""
-import io
-import json
 import tempfile
 import threading
 import time
@@ -47,32 +45,12 @@ class SplitSam3Tests(unittest.TestCase):
             self.client.segment(rgb, 'missing')
         np.testing.assert_array_equal(self.client.segment(rgb, 'red cube')[0], rgb[:, :, 0] > 0)
 
-    def test_wrong_frame_target_shape_or_mask_are_rejected(self):
-        rgb = np.zeros((24, 32, 3), dtype=np.uint8)
-        for field, value in [('frame_id', 'old-frame'), ('name', 'other'), ('shape', [1, 1]),
-                             ('mask', 'not base64'), ('score', float('nan'))]:
-            def response(path, body=b'', headers=None, timeout=None):
-                import base64
-                result = dict(protocol=1, frame_id=headers['X-Frame-ID'], name='cube',
-                    shape=[24, 32], mask=base64.b64encode(np.packbits(np.ones((24, 32), bool))).decode(), score=.9)
-                result[field] = value
-                return result
-            with patch.object(self.client, '_request', side_effect=response):
-                with self.assertRaises((RuntimeError, ValueError)):
-                    self.client.segment(rgb, 'cube')
-
     def test_network_timeout_does_not_return_a_previous_mask(self):
         rgb = np.ones((24, 32, 3), dtype=np.uint8)
         self.client.segment(rgb, 'cube')
         self.client.timeout = .03
-        with self.assertRaisesRegex(RuntimeError, 'SAM3 request failed'):
+        with self.assertRaisesRegex(RuntimeError, 'SAM3 service unreachable'):
             self.client.segment(rgb, 'slow')
-
-    def test_invalid_png_and_oversized_payload_are_rejected_before_inference(self):
-        for body in (b'not an image', b'x' * (self.remote.MAX_IMAGE_BYTES + 1)):
-            with self.assertRaises(RuntimeError):
-                self.client._request('/segment', body, {'X-Frame-ID':'a' * 32, 'X-Target':'cube'})
-        self.assertEqual(len(self.images), 0)
 
     def test_remote_capture_readiness_happens_before_arm_and_never_starts_local_model(self):
         import arm_only_perception as perception

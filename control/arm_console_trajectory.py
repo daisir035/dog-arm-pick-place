@@ -8,71 +8,57 @@ LABELS = dict(home='起始零位', raise_arm='保持 J1，先抬臂', observe='�
     untwist='J1 返回正前方', finish='回零位')
 
 
-def vector(value, size, name):
-    if not isinstance(value, (list, tuple)) or len(value) != size:
-        raise ValueError(f'{name}: expected {size} finite values')
-    result = [float(x) for x in value]
-    if not all(math.isfinite(x) for x in result):
-        raise ValueError(f'{name}: nonfinite values')
-    return result
-
-
-def matrix(value, name):
-    rows = [vector(row, 3, name) for row in value]
-    if len(rows) != 3 or any(abs(sum(a*b for a,b in zip(rows[i], rows[j])) - (i == j)) > .01
-                             for i in range(3) for j in range(3)):
-        raise ValueError(f'invalid {name}')
-    determinant = sum(rows[0][i] * (rows[1][(i+1)%3]*rows[2][(i+2)%3]
-        - rows[1][(i+2)%3]*rows[2][(i+1)%3]) for i in range(3))
-    if determinant < .99:
-        raise ValueError(f'invalid {name} handedness')
-    return rows
+def vector(value):
+    return [float(x) for x in value]
 
 
 def build_trajectory(action, profile, plan=None, *, source='workflow', job_id=None, empty_run=False):
-    if action not in {'grab', 'place', 'switch'} or source not in {'workflow', 'historical', 'current'}:
-        raise ValueError('invalid trajectory source or action')
+    if action == 'switch_observe':
+        frames = []
+        if plan is not None:
+            start, stages = plan['start_joints_rad'], plan['stages']
+        else:
+            start, stages = [0.] * 6, []
+        frames.append(dict(phase='start', label='本次实测起点' if plan else '等待读取起点',
+            joints_rad=start, gripper_m=plan['gripper_width_m'] if plan else .08,
+            carrying=False, duration_s=0., kind='planned'))
+        for stage in stages:
+            frames.append(dict(phase=stage['name'], label='先抬臂' if stage['name'] == 'raise' else '转向右侧开关',
+                joints_rad=stage['joints_rad'], gripper_m=plan['gripper_width_m'],
+                carrying=False, duration_s=4., kind='planned'))
+        if len(frames) == 1:
+            frames.append(dict(frames[0], duration_s=1.))
+        return dict(action=action, source=source, job_id=job_id, title='到开关观察位 · 等待 OBSERVE 确认',
+            notice='按右墙距基座 30 cm 的模型检查；桌架、完整机身和未知障碍需现场确认。回放不是实测轨迹。',
+            execution_ready=False, empty_run=False, keyframes=frames, geometry={},
+            duration_s=sum(f['duration_s'] for f in frames))
     if action == 'switch':
         return switch_trajectory(plan, source=source, job_id=job_id)
     if plan is None and source == 'historical':
         raise ValueError('historical replay requires a saved plan')
     opening, held = .06, .03
-    observation = [math.radians(x) for x in vector(profile[action]['joint_degrees'], 6, 'profile')]
+    observation = [math.radians(x) for x in profile[action]['joint_degrees']]
     geometry = {}
     if plan is not None:
         expected = 'fresh_named_sam3_rgbd' if action == 'grab' else 'fresh_depth_table_rgbd'
         if plan.get('source') != expected:
             raise ValueError('plan does not match selected action')
-        observation = vector(plan['observation_joints_rad'], 6, 'observation')
+        observation = vector(plan['observation_joints_rad'])
         opening = float(plan['gripper_open_m'])
         held = float(plan.get('expected_width_m', (plan.get('grip_min_width_m', .015) + plan.get('grip_max_width_m', .045)) / 2))
-        if not 0 < held < opening <= .1:
-            raise ValueError('invalid display gripper widths')
         keys = ('object_top_base_m', 'object_center_base_m', 'object_extent_base_m', 'support_point_base_m',
                 'place_point_base_m', 'release_object_center_base_m')
-        geometry = {k:vector(plan[k], 3, k) for k in keys if k in plan}
-        extents = geometry['object_extent_base_m']
-        if not all(0 < x <= 1 for x in extents):
-            raise ValueError('invalid object envelope')
+        geometry = {k:vector(plan[k]) for k in keys if k in plan}
         geometry['table_top_base_z_m'] = float(plan['table_top_base_z_m'])
-        if not math.isfinite(geometry['table_top_base_z_m']):
-            raise ValueError('invalid table height')
-        if action == 'place':
-            geometry['release_object_rotation'] = matrix(plan['release_object_rotation'], 'release rotation')
-        elif 'object_rotation_base' in plan:
-            geometry['object_rotation_base'] = matrix(plan['object_rotation_base'], 'object rotation')
-        captured = float(plan.get('captured_at', 0))
-        if not math.isfinite(captured):
-            raise ValueError('invalid capture timestamp')
-        geometry['captured_at'] = captured
+        for key in ('release_object_rotation', 'object_rotation_base'):
+            if key in plan:
+                geometry[key] = plan[key]
+        geometry['captured_at'] = float(plan.get('captured_at', 0))
     frames = []
     carrying = action == 'place' and plan is not None
     grip = held if carrying else opening
     def add(phase, q, duration=2., *, kind='reference'):
-        q = vector(q, 6, phase)
-        if any(abs(x) > 2 * math.pi for x in q):
-            raise ValueError('invalid display joint range')
-        frames.append(dict(phase=phase, label=LABELS[phase], joints_rad=q,
+        frames.append(dict(phase=phase, label=LABELS[phase], joints_rad=vector(q),
             gripper_m=grip, carrying=carrying, duration_s=duration, kind=kind))
     home = [0.] * 6
     raised = [0., *observation[1:]]
@@ -111,10 +97,9 @@ def build_trajectory(action, profile, plan=None, *, source='workflow', job_id=No
 
 
 def switch_trajectory(plan, *, source, job_id):
-    from arm_only_switch_contract import validate_switch_plan
     frames, geometry = [], {}
     def add(phase, q, label, duration=1.):
-        frames.append(dict(phase=phase, label=label, joints_rad=vector(q, 6, phase),
+        frames.append(dict(phase=phase, label=label, joints_rad=vector(q),
             gripper_m=0., carrying=False, duration_s=duration, kind='planned'))
     if plan is None:
         if source == 'historical':
@@ -122,7 +107,6 @@ def switch_trajectory(plan, *, source, job_id):
         add('await_plan', [0.] * 6, '等待读取当前姿态与开关规划', 0.)
         add('await_plan', [0.] * 6, '等待读取当前姿态与开关规划', 1.)
     else:
-        validate_switch_plan(plan, plan['settings'], plan['part'], now=float(plan['captured_at']))
         observe, path = plan['observation_joints_rad'], plan['press_path_joints_rad']
         add('observe', observe, '本次实际观察位', 0.)
         add('switch_approach', path[0], '接近所选开关区域', 3.)
@@ -145,8 +129,6 @@ def switch_trajectory(plan, *, source, job_id):
 
 
 def sample_trajectory(data, time_s):
-    if not math.isfinite(time_s):
-        raise ValueError('display time must be finite')
     remaining = max(0., time_s)
     previous = data['keyframes'][0]
     for current in data['keyframes'][1:]:

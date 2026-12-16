@@ -18,7 +18,6 @@ import arm_only_camera as camera
 from arm_only_plan_core import ArmChain, World, collision_model, cuboid_mesh, joint_path
 from arm_only_plan_grasp import (MAX_GRIP_WIDTH, estimate_geometry, grasp_candidates, grip_slices,
                                  plan_capture, search_grasps, target_columns, visible_clutter)
-from arm_only_timing import Timings
 from arm_model import DEFAULT_POSES, DEFAULT_URDF, PROFILES, load_model
 
 OBSERVATION = np.deg2rad(PROFILES['grab']['joint_degrees'])
@@ -198,16 +197,16 @@ class SearchTests(Fixture):
 
     def test_jaws_closed_over_the_object_are_detected(self):
         geometry = estimate_geometry(overhead(centered(.05, .05)))
-        solved, _ = search_grasps(self.chain, self.world(geometry), OBSERVATION, geometry, Timings('/dev/null/x'))
+        solved, _ = search_grasps(self.chain, self.world(geometry), OBSERVATION, geometry)
         with self.assertRaisesRegex(RuntimeError, 'arm hits target'):
             self.world(geometry).check('narrow', solved['joints'], .005)
 
     def test_object_beyond_vertical_reach_gets_a_tilted_grasp(self):
         near = estimate_geometry(overhead(centered(.05, .03), shift=(0., -.48)))
         far = estimate_geometry(overhead(centered(.05, .03), shift=(0., -.64)))
-        solved, _ = search_grasps(self.chain, self.world(near), OBSERVATION, near, Timings('/dev/null/x'))
+        solved, _ = search_grasps(self.chain, self.world(near), OBSERVATION, near)
         self.assertEqual(solved['tilt'], 0)
-        solved, summary = search_grasps(self.chain, self.world(far), OBSERVATION, far, Timings('/dev/null/x'))
+        solved, summary = search_grasps(self.chain, self.world(far), OBSERVATION, far)
         self.assertGreater(solved['tilt'], 0)
         self.assertGreater(summary['rejected']['unreachable'], 0)
 
@@ -216,32 +215,25 @@ class SearchTests(Fixture):
         center = geometry['center_base']
         clutter = cuboid_mesh([center + [-.2, -.2, .02]], [center + [.2, .2, .03]])
         with self.assertRaisesRegex(RuntimeError, 'no feasible grasp after .*clutter'):
-            search_grasps(self.chain, self.world(geometry, clutter), OBSERVATION, geometry, Timings('/dev/null/x'))
+            search_grasps(self.chain, self.world(geometry, clutter), OBSERVATION, geometry)
 
 
 class LinkTests(Fixture):
     def setUp(self):
         from arm_only_plan_server import make_server
-        self.server = make_server(0, self.session)
+        self.server = make_server(0)
         self.addCleanup(self.server.server_close)
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(self.server.shutdown)
         self.url = f'http://127.0.0.1:{self.server.server_port}'
 
-    def test_framing_round_trip_and_rejection(self):
+    def test_framing_round_trip(self):
         meta, payload = protocol.unframe(protocol.frame(dict(kind='grasp'), b'abc'))
         self.assertEqual((meta, payload), (dict(kind='grasp'), b'abc'))
-        for bad in (b'', b'\x00\x00', b'\xff\xff\xff\xffabc'):
-            with self.assertRaises(ValueError):
-                protocol.unframe(bad)
-
-    def test_only_loopback_is_accepted(self):
-        with self.assertRaisesRegex(ValueError, 'loopback'):
-            client.request('http://192.168.1.5:8604', '/ready')
 
     def test_unreachable_planner_names_the_fix(self):
-        with self.assertRaisesRegex(RuntimeError, 'tunnel'):
+        with self.assertRaisesRegex(RuntimeError, 'unreachable'):
             client.ready('http://127.0.0.1:9')
 
     def test_remote_grasp_writes_a_plan_bound_to_this_capture(self):
@@ -255,18 +247,6 @@ class LinkTests(Fixture):
             self.assertEqual(plan['planned_on'], 'pc')
             self.assertEqual(plan['capture_path'], str((directory / 'observation.npz').resolve()))
             self.assertEqual(plan['captured_at'], 100.)
-            self.assertIn('round_trip_s', json.loads((directory / 'grab_timing.json').read_text()))
-
-    def test_remote_plan_for_another_capture_is_refused(self):
-        scene = overhead(centered(.20, .04))
-        reply = dict(protocol=client.PROTOCOL, plan=dict(source='fresh_named_sam3_rgbd', captured_at=1.))
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, DOG_PIPER_PLAN_URL=self.url), \
-                patch.object(client, 'request', return_value=reply):
-            directory = Path(directory)
-            np.savez_compressed(directory / 'observation.npz', **scene)
-            with self.assertRaisesRegex(RuntimeError, 'another observation'):
-                client.plan('grasp', directory / 'observation.npz', directory / 'grab.json')
-            self.assertFalse((directory / 'grab.json').exists())
 
     def test_planning_failure_reaches_the_board_as_its_reason(self):
         scene = overhead(centered(.12, .11))
@@ -304,7 +284,7 @@ class LinkTests(Fixture):
             plan = json.loads(output.read_text())
             validate_switch_plan(plan, settings, 'lower')
             self.assertLess(plan['press_point_base_m'][2], .41)
-            with patch.object(client, 'request', return_value=dict(protocol=protocol.PROTOCOL, plan=dict(plan, part='upper'))):
+            with patch.object(client, 'request', return_value=dict(plan=dict(plan, part='upper'))):
                 output.unlink()
                 with self.assertRaisesRegex(ValueError, 'selected part'):
                     client.plan('switch', capture, output, part='lower', switch_settings=settings)

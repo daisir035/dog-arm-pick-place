@@ -1,6 +1,8 @@
 """Lightweight kinematics and a reusable collision world shared by both planners."""
 from contextlib import contextmanager
+from functools import lru_cache
 import tempfile
+from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -84,6 +86,36 @@ def collision_model(urdf_path):
         yield client, arm
     finally:
         p.disconnect(client)
+
+
+@lru_cache(maxsize=1)
+def default_session():
+    """Arm model and collision world, loaded once per process and reused by every plan."""
+    from arm_model import DEFAULT_POSES, DEFAULT_URDF, PROFILES, load_model
+
+    model, _, _ = load_model(DEFAULT_URDF, DEFAULT_POSES)
+    context = collision_model(DEFAULT_URDF)
+    return SimpleNamespace(chain=ArmChain(model, PROFILES['joint_names']), collision=context.__enter__(), context=context)
+
+
+def ransac_plane(points, *, threshold, iterations, seed, max_tilt_degrees=10.):
+    """Best near-horizontal plane through a sample; returns (sample, (point, normal) or None, inlier count)."""
+    rng = np.random.default_rng(seed)
+    sample = points[rng.choice(len(points), min(6000, len(points)), replace=False)]
+    best, best_count = None, 0
+    for _ in range(iterations):
+        a, b, c = sample[rng.choice(len(sample), 3, replace=False)]
+        normal = np.cross(b - a, c - a)
+        length = np.linalg.norm(normal)
+        if length < 1e-10:
+            continue
+        normal /= length
+        if abs(normal[2]) < np.cos(np.deg2rad(max_tilt_degrees)):
+            continue
+        count = int((np.abs((sample - a) @ normal) <= threshold).sum())
+        if count > best_count:
+            best, best_count = (a, normal), count
+    return sample, best, best_count
 
 
 def cuboid_mesh(lower, upper):

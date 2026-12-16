@@ -1,6 +1,4 @@
 """Console maintenance actions; arm and CAN are faked."""
-import json
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -64,7 +62,7 @@ class HomeTests(unittest.TestCase):
         robot.get_joint_angles.return_value = SimpleNamespace(msg=list(np.deg2rad([-90, 60, -60, 0, 60, 0])))
         robot.get_joints_enable_status_list.return_value = [True] * 6
         measured = np.deg2rad([0, 60.2, -60, 0, 60, 0])
-        with patch.object(maintain, 'open_arm', return_value=robot), patch.object(maintain, 'record_home'), \
+        with patch.object(maintain, 'open_arm', return_value=(robot, None)), \
                 patch.object(maintain, 'follow_joint_segment', side_effect=[measured, np.zeros(6)]) as move:
             maintain.home()
         np.testing.assert_allclose(move.call_args_list[1].args[1], measured)
@@ -72,26 +70,14 @@ class HomeTests(unittest.TestCase):
         robot.disconnect.assert_called_once()
         self.assertFalse([c for c in robot.mock_calls if 'gripper' in str(c)])
 
-    def test_interrupted_cycle_can_resume_from_zero_but_a_finished_one_is_untouched(self):
-        with tempfile.TemporaryDirectory() as directory:
-            state = Path(directory) / 'latest_grab.json'
-            with patch.object(maintain, 'STATE', state):
-                maintain.record_home()  # No grasp recorded: nothing to do.
-                self.assertFalse(state.exists())
-                state.write_text(json.dumps(dict(status='place_observing', plan='x')))
-                maintain.record_home()
-                self.assertEqual(json.loads(state.read_text())['status'], 'home_holding')
-                state.write_text(json.dumps(dict(status='released_home')))
-                maintain.record_home()
-                self.assertEqual(json.loads(state.read_text())['status'], 'released_home')
-
     def test_enable_times_out_with_guidance(self):
+        import arm_only_observe as observe
         robot = MagicMock()
         robot.get_joints_enable_status_list.return_value = [True] * 5 + [False]
         clock = iter(range(100))
-        with patch.object(maintain.time, 'monotonic', lambda: next(clock)), patch.object(maintain.time, 'sleep'):
+        with patch.object(observe.time, 'monotonic', lambda: next(clock)), patch.object(observe.time, 'sleep'):
             with self.assertRaisesRegex(TimeoutError, 'emergency stop'):
-                maintain.ensure_enabled(robot)
+                maintain.enable_all(robot)
 
 
 class ConsoleTests(unittest.TestCase):

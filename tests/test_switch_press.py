@@ -23,7 +23,7 @@ def rocker():
     mask[70:170, 130:190] = True
     depth[mask] -= .008
     return dict(depth_m=depth, mask=mask, intrinsics=np.array([600., 600., 160., 120.]),
-                T_camera=transform, joints_rad=np.zeros(6), object_name='light switch rocker',
+                T_camera=transform, joints_rad=np.zeros(6), object_name='dark gray switch',
                 captured_at=time.time(), score=.95)
 
 
@@ -45,9 +45,7 @@ class GeometryTests(unittest.TestCase):
         target = switch_geometry(scene, 'upper', .008)
         self.assertGreater(target['point'][2], .31)
 
-    def test_invalid_part_missing_depth_and_multiple_rockers_fail(self):
-        with self.assertRaises(ValueError):
-            switch_geometry(rocker(), 'middle', .008)
+    def test_missing_depth_and_multiple_rockers_fail(self):
         scene = rocker()
         scene['depth_m'][scene['mask']] = 0
         with self.assertRaisesRegex(RuntimeError, 'depth'):
@@ -119,8 +117,6 @@ class PlanningTests(unittest.TestCase):
             np.savez_compressed(capture, **scene)
             plan = plan_capture(capture, output, part='upper', settings=settings)
             validate_switch_plan(plan, settings, 'upper')
-            timing = json.loads((Path(directory) / 'switch_timing.json').read_text())
-            self.assertIsNone(timing['last_failed_stage'])
             self.assertGreater(plan['tool_tilt_degrees'], 0)
             path = np.asarray(plan['press_tip_path_base_m'])
             self.assertGreater(path[0, 2], .74)
@@ -209,6 +205,7 @@ class WorkflowTests(unittest.TestCase):
         from unittest.mock import MagicMock
 
         def capture(name, path):
+            self.assertEqual(name, 'dark gray switch')
             scene = rocker()
             scene['object_name'] = name
             scene['T_camera'] = np.array([[0., 0., 1., -.06], [-1., 0., 0., 0.],

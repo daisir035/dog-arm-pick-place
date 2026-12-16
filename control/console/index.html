@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="csrf-token" content="__CSRF_TOKEN__"><title>PiPER 机械臂控制台</title><link rel="stylesheet" href="/app.css"><script src="/app.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PiPER 机械臂控制台</title><link rel="stylesheet" href="/app.css"><script src="/app.js" defer></script></head>
 <body>
 <header class="topbar"><div class="brand"><span class="brand-icon" aria-hidden="true">⌁</span><div><h1>PiPER 机械臂控制台</h1><p>抓取 <span>/</span> 放置 <span>/</span> 开关灯</p></div></div><div class="connection"><span id="connection-dot" class="dot"></span><span id="connection">正在连接控制台</span><time id="clock"></time></div></header>
 <div class="device-strip" aria-label="设备状态"><div><span class="device-label">相机</span><strong id="camera-status">尚未查询</strong></div><div><span class="device-label">机械臂</span><strong id="arm-status">尚未查询</strong></div><div><span class="device-label">识别链路</span><strong id="sam-status">待检查</strong></div><div class="freshness"><span id="status-time">设备状态需手动刷新</span></div></div>
@@ -11,12 +11,12 @@
 <label class="check-label operator-ack"><input id="acknowledge" type="checkbox"><span>已检查现场与支撑，允许机械臂动作</span></label>
 <div class="workflow-card"><h3>抓取流程</h3><p>观察 → 识别 → 本机规划 → 抓取 → 携物回零</p><button class="primary workflow-dispatch" data-action="grab" disabled>下发抓取流程</button><button class="preview-button" data-action="grab_preview">预览抓取动作</button></div>
 <div class="workflow-card"><h3>放置流程</h3><p>到观察位 → 本机规划 → 确认 → 桌面上方松爪 → 回零</p><label class="check-label secondary-check"><input id="empty-run" type="checkbox"><span>空爪放置演练</span></label><button class="primary workflow-dispatch" data-action="place" disabled>下发放置流程</button><button class="preview-button" data-action="place_preview">预览放置动作</button></div>
-<div class="workflow-card"><h3>开关灯</h3><p>当前姿态观察 → 定位翘板 → 确认 → 按一次 → 撤回观察位</p><fieldset class="switch-parts"><legend>按压区域</legend><label><input type="radio" name="switch-part" value="upper" checked> 上半部</label><label><input type="radio" name="switch-part" value="lower"> 下半部</label></fieldset><p class="hint">先让单个翘板完整入镜。实机按压要求末端已标定、空爪闭合；上下不预设亮灭。</p><button class="primary workflow-dispatch" data-action="switch" disabled>下发开关按压</button><button class="preview-button" data-action="switch_preview">识别并预览所选区域</button></div>
+<div class="workflow-card"><h3>开关灯</h3><p>到开关观察位 → 识别翘板 → 确认 → 按一次 → 撤回观察位</p><fieldset class="switch-parts"><legend>按压区域</legend><label><input type="radio" name="switch-part" value="upper" checked> 上半部</label><label><input type="radio" name="switch-part" value="lower"> 下半部</label></fieldset><p class="hint">右墙距基座约 30 cm；零位先抬臂再转右侧，等待 OBSERVE 确认。须核对机身稳定、空爪和完整扫掠空间。</p><button class="preview-button" data-action="switch_observe" disabled>到开关观察位</button><p class="hint">到位后核对单个翘板完整入镜，再识别。实机按压要求末端已标定、空爪闭合；上下不预设亮灭。</p><button class="primary workflow-dispatch" data-action="switch" disabled>下发开关按压</button><button class="preview-button" data-action="switch_preview">识别并预览所选区域</button></div>
 <div class="workflow-card"><h3>机械臂维护</h3><p>重置 CAN 和使能不会移动机械臂，回零点会先归正 J1 再回零。三者都不会松爪。</p><div class="utility-actions"><button id="can-reset" data-action="can_reset">重置 CAN</button><button data-action="enable">使能机械臂</button><button data-action="home">回零点</button></div></div>
 <p id="execution-reason" class="execution-reason">先刷新设备状态，确认机械臂已就绪。</p>
 <div class="divider"></div><h3>相机与链路诊断</h3><div class="utility-actions"><button id="start-services">启动 SAM3 服务</button><button data-action="camera">单独拍摄并识别</button><button data-action="check">检查识别链路</button><button data-action="status">刷新设备状态</button></div><p class="hint">诊断不下发机械臂动作。启动服务同时启动本机规划，模型首次加载约需 10 秒。</p>
 <div class="operator-note">运动中需要停止时，使用现场实体急停。取消仅在等待确认时可用。</div>
-<div class="storage-status"><strong>历史数据自动清理</strong><p id="storage-local">本机用量检测中</p><p id="storage-remote">远端用量检测中</p><p id="storage-policy">优先删除最旧的已结束任务，保护当前任务与抓取记录。</p></div>
+<div class="storage-status"><strong>历史数据自动清理</strong><p>本机与远端各保留最近 20 个任务，保护当前任务与最新抓取记录。</p></div>
 </aside>
 <section class="sensor-area" aria-label="动作规划与任务反馈">
 <div class="planning-heading"><div><h2>机械臂动作规划</h2><p id="trajectory-title">抓取 · 流程参考</p></div><span id="trajectory-source" class="tag">流程参考</span></div>

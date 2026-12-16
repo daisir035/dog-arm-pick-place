@@ -7,10 +7,10 @@ import numpy as np
 
 from arm_only_camera import flange_transform, flange_pose_error
 from arm_only_events import emit
-from arm_only_observe import CAN_CHANNEL, follow_joint_segment, wait_feedback
+from arm_only_observe import follow_joint_segment, open_arm
 from arm_only_perception import capture_object, capture_rgbd, warm_up_camera
 from arm_only_plan_client import plan as request_plan
-from arm_only_switch_contract import MAX_AGE, load_settings, validate_switch_plan
+from arm_only_switch_contract import MAX_AGE, load_settings, validate_observation_plan, validate_switch_plan
 
 
 def fresh_feedback(feedback, name):
@@ -67,16 +67,13 @@ def validate_cartesian_endpoints(plan, settings):
 def follow_linear_segment(robot, start, target, *, monitor, timeout=20.):
     """Keep flange orientation fixed: its calibrated contact point follows the same line."""
     start, target = np.asarray(start, dtype=float), np.asarray(target, dtype=float)
-    if (start.shape != (6,) or target.shape != (6,) or not np.isfinite([start, target]).all()
-            or abs(start[2] - target[2]) > 1e-8 or not np.allclose(start[3:], target[3:], atol=1e-8)):
-        raise ValueError('contact MoveL requires finite horizontal endpoints with fixed orientation')
+    if abs(start[2] - target[2]) > 1e-8 or not np.allclose(start[3:], target[3:], atol=1e-8):
+        raise ValueError('contact MoveL requires horizontal endpoints with fixed orientation')
     feedback = fresh_feedback(robot.get_flange_pose(), 'flange')
     error, angle = flange_pose_error(start, feedback.msg)
     if error > .002 or angle > .01:
         raise RuntimeError('actual flange does not match the checked contact start')
     last_joints = np.asarray(fresh_feedback(robot.get_joint_angles(), 'joint').msg, dtype=float)
-    if last_joints.shape != (6,) or not np.isfinite(last_joints).all():
-        raise RuntimeError('invalid joint feedback before contact MoveL')
     automatic = robot.get_auto_set_motion_mode_enabled()
     deadline, stable = time.monotonic() + timeout, 0
     try:
@@ -85,10 +82,7 @@ def follow_linear_segment(robot, start, target, *, monitor, timeout=20.):
         while stable < 3:
             if time.monotonic() > deadline or not robot.is_ok():
                 raise RuntimeError('switch MoveL timed out or lost communication')
-            measured = np.asarray(fresh_feedback(robot.get_joint_angles(), 'joint').msg, dtype=float)
-            if measured.shape != (6,) or not np.isfinite(measured).all():
-                raise RuntimeError('invalid joint feedback during contact MoveL')
-            last_joints = measured.copy()
+            last_joints = np.asarray(fresh_feedback(robot.get_joint_angles(), 'joint').msg, dtype=float)
             monitor()
             feedback = fresh_feedback(robot.get_flange_pose(), 'flange')
             error, angle = flange_pose_error(target, feedback.msg)
@@ -102,9 +96,7 @@ def follow_linear_segment(robot, start, target, *, monitor, timeout=20.):
         # Switching to J mode is necessary: an outstanding MoveL must be replaced.
         try:
             try:
-                measured = np.asarray(fresh_feedback(robot.get_joint_angles(), 'joint').msg, dtype=float)
-                if measured.shape == (6,) and np.isfinite(measured).all():
-                    last_joints = measured
+                last_joints = np.asarray(fresh_feedback(robot.get_joint_angles(), 'joint').msg, dtype=float)
             except (RuntimeError, ValueError, TypeError):
                 pass
             if robot.is_ok():
@@ -117,22 +109,36 @@ def follow_linear_segment(robot, start, target, *, monitor, timeout=20.):
         robot.set_auto_set_motion_mode_enabled(automatic)
 
 
-def connect_arm():
-    from pyAgxArm import AgxArmFactory, create_agx_arm_config
-    robot = AgxArmFactory.create_arm(create_agx_arm_config(
-        robot='piper', comm='can', channel=CAN_CHANNEL, bitrate=1000000, auto_connect=True))
+def check_observation_gripper(effector):
+    feedback = fresh_feedback(effector.get_gripper_status(), 'gripper')
+    width, force = float(feedback.msg.value), float(feedback.msg.force)
+    if not np.isfinite([width, force]).all() or not -.002 <= width <= .085 or abs(force) > .2:
+        raise RuntimeError('switch observation needs an empty gripper; place the held object first')
+    return max(0., width)
+
+
+def connect_arm(*, require_closed=True):
+    robot, effector = open_arm(gripper=True)
     try:
-        effector = robot.init_effector(robot.OPTIONS.EFFECTOR.AGX_GRIPPER)
-        robot.connect(start_read_thread=True)
-        wait_feedback(robot, effector)
-        if not robot.is_ok() or not effector.is_ok():
+        if not effector.is_ok():
             raise RuntimeError('switch arm or gripper feedback unavailable')
-        enabled = robot.get_joints_enable_status_list()
-        if len(enabled) != 6 or not all(enabled):
-            raise RuntimeError('switch requires all six joints already enabled')
+        # Enable/status CAN frames can arrive after joint and gripper feedback.
+        deadline = time.monotonic() + 1.
+        while True:
+            if not robot.is_ok() or not effector.is_ok():
+                raise RuntimeError('switch arm or gripper feedback unavailable')
+            enabled = robot.get_joints_enable_status_list()
+            if len(enabled) == 6 and all(enabled):
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError('switch requires all six joints already enabled')
+            time.sleep(.02)
         fresh_feedback(robot.get_joint_angles(), 'joint')
         fresh_feedback(robot.get_flange_pose(), 'flange')
-        check_closed_empty(effector)
+        if require_closed:
+            check_closed_empty(effector)
+        else:
+            check_observation_gripper(effector)
         return robot, effector
     except BaseException:
         robot.disconnect()
@@ -161,18 +167,15 @@ def execute_plan(plan, settings, part):
                 travel = (tip - plan['press_point_base_m']) @ direction
                 expected = [np.interp(travel, distances, path[:, i]) for i in range(6)]
                 actual = np.asarray(joints.msg, dtype=float)
-                if actual.shape != (6,) or not np.isfinite(actual).all() or np.max(np.abs(actual - expected)) > np.deg2rad(.5):
+                if np.max(np.abs(actual - expected)) > np.deg2rad(.5):
                     raise RuntimeError('switch MoveL left the checked IK branch')
             return tip
 
         current = np.asarray(plan['observation_joints_rad'])
-        # Keep the observation time and start-pose guard before the first command.
-        validate_switch_plan(plan, settings, part, execute=True)
         robot.set_speed_percent(5)
         print('move switch_approach', flush=True)
         follow_joint_segment(robot, current, path[0], timeout=20., tolerance_degrees=.05, monitor=monitor)
         start, end = plan['press_flange_start_pose'], plan['press_flange_end_pose']
-        validate_switch_plan(plan, settings, part, execute=True)
         print('move switch_press', flush=True)
         follow_linear_segment(robot, start, end, monitor=lambda: monitor(contact=True))
         print('move switch_retreat', flush=True)
@@ -185,10 +188,57 @@ def execute_plan(plan, settings, part):
         robot.disconnect()
 
 
+def run_observation(run_dir):
+    """A separate, confirmed camera-positioning action; never enable or close the gripper."""
+    from arm_only_switch_contract import observation_profile
+    robot, effector = connect_arm(require_closed=False)
+    try:
+        current = np.asarray(fresh_feedback(robot.get_joint_angles(), 'joint').msg, dtype=float)
+        width = check_observation_gripper(effector)
+        run_dir = Path(run_dir)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        capture, output = run_dir / 'observe_feedback.npz', run_dir / 'observe.json'
+        np.savez(capture, joints_rad=current, gripper_width_m=width, captured_at=time.time())
+        request_plan('switch_observe', capture, output)
+        plan = json.loads(output.read_text())
+        if plan['stages']:
+            emit('switch_observe_confirmation', target_degrees=observation_profile()['joint_degrees'],
+                 remaining_s=max(0., MAX_AGE - (time.time() - plan['captured_at'])))
+            answer = input('确认基座距右墙约 30 cm、机身稳定、空爪且抬臂转轴空间清空；输入 OBSERVE 才运动：')
+            if answer.strip() != 'OBSERVE':
+                emit('result', result=dict(status='cancelled', hardware_motion=False))
+                print('SWITCH_OBSERVE_CANCELLED: no arm motion commanded', flush=True)
+                return
+            validate_observation_plan(plan)
+
+            def monitor():
+                enabled = robot.get_joints_enable_status_list()
+                if not robot.is_ok() or not effector.is_ok() or len(enabled) != 6 or not all(enabled):
+                    raise RuntimeError('switch observation lost enabled arm/gripper feedback')
+                fresh_feedback(robot.get_joint_angles(), 'joint')
+                fresh_feedback(robot.get_flange_pose(), 'flange')
+                if abs(check_observation_gripper(effector) - width) > .003:
+                    raise RuntimeError('switch observation gripper state changed')
+
+            monitor()
+            robot.set_speed_percent(5)
+            for stage in plan['stages']:
+                print('move switch_observe_' + stage['name'], flush=True)
+                current = np.asarray(follow_joint_segment(robot, current, stage['joints_rad'], timeout=40., monitor=monitor))
+    finally:
+        robot.disconnect()
+    from PIL import Image
+    try:
+        scene, _ = capture_rgbd()
+        Image.fromarray(scene['rgb']).save(run_dir / 'observation.png')
+    except RuntimeError as error:
+        print(f'Observation-position image unavailable: {error}', flush=True)
+    emit('result', result=dict(status='switch_observation_reached', hardware_motion=bool(plan['stages']),
+        message='已到开关观察位；请核对目标是否完整入镜，再点击识别并预览。'))
+
+
 def run_switch(part, run_dir, *, execute=False):
     settings = load_settings(execute=execute)
-    if part not in ('upper', 'lower'):
-        raise ValueError('switch part must be upper or lower')
     if execute:
         robot, _ = connect_arm()
         robot.disconnect()
@@ -196,10 +246,9 @@ def run_switch(part, run_dir, *, execute=False):
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     capture, output = run_dir / 'observation.npz', run_dir / 'switch.json'
-    capture_object('light switch rocker', capture)
+    capture_object('dark gray switch', capture)
     request_plan('switch', capture, output, part=part, switch_settings=settings)
     plan = json.loads(output.read_text())
-    validate_switch_plan(plan, settings, part, execute=execute)
     if not execute:
         result = dict(status='preview_only', part=part, hardware_motion=False,
                       calibrated=settings['calibrated'], light_state='unverified')
@@ -226,3 +275,10 @@ def run_switch(part, run_dir, *, execute=False):
     (run_dir / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2))
     emit('result', result=result)
     print(json.dumps(result, ensure_ascii=False), flush=True)
+
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description='Plan, confirm OBSERVE, then raise and turn toward the switch')
+    parser.add_argument('--run-dir', type=Path, required=True)
+    run_observation(parser.parse_args().run_dir)

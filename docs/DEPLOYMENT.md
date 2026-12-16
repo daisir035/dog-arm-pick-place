@@ -48,7 +48,7 @@ cp deploy.env.example deploy.env
 
 | 变量 | 含义 |
 |---|---|
-| `SERVER_HOST` | 板端 SSH 主机名 |
+| `SERVER_HOST` | 板端 SSH 主机名；机械臂和相机直接接在本机时填 `local`，不走 SSH，此时在 `server/server.env` 写本机的 `DOG_PIPER_SERVER_PYTHON` 和 `DOG_PIPER_CAN`。移动速度用 `DOG_PIPER_SPEED`（百分比，默认 50；开关按压固定 5%）|
 | `SERVER_ROOT` | 板端部署目录 |
 | `SERVER_PYTHON` | 板端 Python，需已装好相机和机械臂 SDK |
 | `ARM_CAN` | 机械臂 CAN 接口，smalldog 上是 `can1`。**不要写 `can0`**，那是板载 SPI CAN |
@@ -95,13 +95,7 @@ scripts/control.sh status
 scripts/control.sh gui
 ```
 
-启动时打印所有局域网地址和口令文件位置。口令首次启动时自动生成，权限 600：
-
-```bash
-cat control/.access_key
-```
-
-本机访问 `127.0.0.1` 免登录，其他机器需要输入口令。更换口令：停止控制台，删除该文件后重新启动，已登录的会话随之失效。
+启动时打印所有局域网地址。页面没有登录，局域网内任何人都能直接打开并操作。
 
 如果其他机器打不开页面，检查 PC 防火墙是否放行 8610 和 8611。使用 ufw 时：
 

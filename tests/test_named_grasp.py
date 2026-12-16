@@ -12,9 +12,9 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from arm_only_perception import validate_name
-from arm_only_sam3 import select_detection
-from arm_only_plan_grasp import estimate_geometry, grasp_candidates
-from arm_only_grab import fresh_plan, validate_fresh_plan
+from arm_only_sam3_service import select_detection
+from arm_only_plan_grasp import estimate_geometry, grasp_candidates, plan_capture
+from arm_only_grab import fresh_plan
 from arm_only_observe import follow_joint_segment
 
 HERE = Path(__file__).resolve().parent
@@ -73,12 +73,10 @@ class NamedGraspTests(unittest.TestCase):
         self.assertGreaterEqual(pipeline.index, 15)
         self.assertLess(info["delta_ms"], 40)
 
-    def test_rgbd_incompatible_domains_persistent_skew_or_repeated_frames_do_not_pass(self):
+    def test_rgbd_persistent_skew_does_not_pass(self):
         from arm_only_perception import wait_for_synced_rgbd
 
-        for domains, delta in ((("hardware_clock", "global_time"), .01),
-                               (("global_time", "global_time"), 180.),
-                               (("global_time", "global_time"), .01)):
+        for domains, delta in ((("global_time", "global_time"), 180.),):
             color = SimpleNamespace(get_timestamp=lambda: 100., get_frame_timestamp_domain=lambda: domains[0])
             depth = SimpleNamespace(get_timestamp=lambda: 100. + delta, get_frame_timestamp_domain=lambda: domains[1])
             frames = SimpleNamespace(get_color_frame=lambda: color, get_depth_frame=lambda: depth)
@@ -126,16 +124,6 @@ class NamedGraspTests(unittest.TestCase):
         scene["intrinsics"][:2] = 100
         with self.assertRaisesRegex(RuntimeError, "gripper opening"):
             grasp_candidates(estimate_geometry(scene))
-
-    def test_new_grasp_cannot_reuse_stale_or_wrong_named_plan(self):
-        plan = dict(source="fresh_named_sam3_rgbd", object_name="blue block", captured_at=100,
-                    collision_checks=[dict(phase="pregrasp")])
-        validate_fresh_plan(plan, "blue block", now=110)
-        for name, now in (("red cube", 110), ("blue block", 131), ("blue block", 99)):
-            with self.assertRaises(RuntimeError):
-                validate_fresh_plan(plan, name, now=now)
-        with self.assertRaises(RuntimeError):
-            validate_fresh_plan(dict(plan, source="old_fixed_plan"), "blue block", now=110)
 
     def test_capture_and_planner_receive_prompt_before_plan_is_read(self):
         with tempfile.TemporaryDirectory() as directory, patch("arm_only_grab.capture_object") as capture, \
@@ -233,10 +221,7 @@ class NamedGraspTests(unittest.TestCase):
             capture = Path(directory) / "observation.npz"
             output = Path(directory) / "grab.json"
             np.savez_compressed(capture, **scene)
-            result = subprocess.run([sys.executable, str(ROOT / "control/arm_only_plan_grasp.py"),
-                                     "--capture", str(capture), "--output", str(output)], capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            plan = json.loads(output.read_text())
+            plan = plan_capture(capture, output)
             self.assertEqual(plan["object_name"], "blue block")
             self.assertAlmostEqual(plan["object_top_base_m"][0], .02, delta=.002)
             self.assertEqual([c["phase"] for c in plan["collision_checks"]],
@@ -248,9 +233,7 @@ class NamedGraspTests(unittest.TestCase):
             scene["depth_m"][142:170, 138:182] = .36
             np.savez_compressed(capture, **scene)
             output.unlink()
-            uncluttered = subprocess.run([sys.executable, str(ROOT / "control/arm_only_plan_grasp.py"),
-                                          "--capture", str(capture), "--output", str(output)], capture_output=True, text=True)
-            self.assertEqual(uncluttered.returncode, 0, uncluttered.stderr)
+            plan_capture(capture, output)
             self.assertTrue(output.exists())
 
 

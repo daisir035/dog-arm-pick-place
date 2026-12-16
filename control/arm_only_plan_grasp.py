@@ -6,10 +6,7 @@ limits. The gripper opening is the only size limit. The operator still
 establishes clearance for the fixed observation sweep.
 """
 
-import argparse
 from collections import Counter
-from contextlib import nullcontext
-from arm_only_timing import Timings
 import json
 import time
 from pathlib import Path
@@ -18,7 +15,7 @@ import numpy as np
 from scipy.ndimage import binary_dilation
 from scipy.spatial.transform import Rotation
 
-from arm_only_plan_core import ArmChain, TCP_OFFSET, World, collision_model, cuboid_mesh, joint_path, plane_rotation
+from arm_only_plan_core import TCP_OFFSET, World, cuboid_mesh, default_session, joint_path, plane_rotation, ransac_plane
 
 MAX_OPENING = .07  # Measured jaw travel; the SDK accepts more but the gripper stops here.
 OPENING_MARGIN = .004
@@ -36,12 +33,6 @@ def scene_points(scene):
     mask = np.asarray(scene["mask"], dtype=bool)
     intr = np.asarray(scene["intrinsics"], dtype=float)
     transform = np.asarray(scene["T_camera"], dtype=float)
-    if depth.ndim != 2 or mask.shape != depth.shape:
-        raise ValueError("mask and aligned depth shapes must match")
-    if intr.shape != (4,) or not np.isfinite(intr).all() or np.any(intr[:2] <= 0):
-        raise ValueError("invalid camera intrinsics")
-    if transform.shape != (4, 4) or not np.isfinite(transform).all():
-        raise ValueError("invalid camera transform")
     valid = np.isfinite(depth) & (depth > .05) & (depth < 1.5)
     if mask.sum() < 100 or (mask & valid).sum() < max(100, .7 * mask.sum()):
         raise RuntimeError("target has insufficient valid depth")
@@ -54,24 +45,11 @@ def scene_points(scene):
 
 def fit_support(candidates, center_xy):
     """Largest near-horizontal plane; tolerate a slightly tilted table or calibration."""
-    rng = np.random.default_rng(42)
-    sampled = candidates[rng.choice(len(candidates), min(6000, len(candidates)), replace=False)]
-    best = None
-    for _ in range(160):
-        a, b, c = sampled[rng.choice(len(sampled), 3, replace=False)]
-        normal = np.cross(b - a, c - a)
-        length = np.linalg.norm(normal)
-        if length < 1e-8:
-            continue
-        normal /= length
-        if abs(normal[2]) < np.cos(np.deg2rad(MAX_TABLE_TILT_DEGREES)):
-            continue
-        inliers = np.abs((sampled - a) @ normal) < .004
-        if best is None or inliers.sum() > best.sum():
-            best = inliers
+    sampled, best, _ = ransac_plane(candidates, threshold=.004, iterations=160, seed=42,
+                                    max_tilt_degrees=MAX_TABLE_TILT_DEGREES)
     if best is None:
         raise RuntimeError("no horizontal support plane candidate")
-    support = sampled[best]
+    support = sampled[np.abs((sampled - best[0]) @ best[1]) <= .004]
     centroid = support.mean(axis=0)
     normal = np.linalg.svd(support - centroid, full_matrices=False)[2][-1]
     normal = normal if normal[2] > 0 else -normal
@@ -243,7 +221,7 @@ def check_grasp(world, observation, grasp, candidate, geometry, opening):
     return [dict(phase="approach", samples=len(joint_path(observation, grasp, 1.5)))] + checks
 
 
-def search_grasps(chain, world, observation, geometry, timing, budget_s=PLAN_BUDGET_S):
+def search_grasps(chain, world, observation, geometry, budget_s=PLAN_BUDGET_S):
     candidates = grasp_candidates(geometry)
     deadline = time.monotonic() + budget_s
     reasons = Counter()
@@ -255,23 +233,18 @@ def search_grasps(chain, world, observation, geometry, timing, budget_s=PLAN_BUD
             break
         tried += 1
         flange_position = candidate["tcp"] - candidate["rotation"] @ np.array([0, 0, TCP_OFFSET])
-        started = time.perf_counter()
         seeds = [observation] if previous is None else [previous, observation]
         grasp = chain.solve(candidate["rotation"], flange_position, seeds)
-        timing.add("grasp_ik", time.perf_counter() - started)
         if grasp is None:
             reasons["unreachable"] += 1
             continue
         previous = grasp
         opening = float(min(MAX_OPENING, candidate["width"] + .025))
-        started = time.perf_counter()
         try:
             checks = check_grasp(world, observation, grasp, candidate, geometry, opening)
         except RuntimeError as error:
             reasons[str(error)] += 1
             continue
-        finally:
-            timing.add("grasp_collision_checks", time.perf_counter() - started)
         solved = dict(candidate, joints=grasp, opening=opening, checks=checks)
         break
     summary = dict(candidates=len(candidates), tried=tried, rejected=dict(reasons.most_common()))
@@ -282,33 +255,17 @@ def search_grasps(chain, world, observation, geometry, timing, budget_s=PLAN_BUD
 
 
 def plan_capture(capture, output, *, session=None):
-    from arm_model import DEFAULT_URDF, DEFAULT_POSES, PROFILES, load_model
-
-    timing = Timings(output)
+    session = session or default_session()
     with np.load(capture, allow_pickle=False) as scene:
-        with timing.stage("grasp_geometry"):
-            geometry = estimate_geometry(scene)
+        geometry = estimate_geometry(scene)
         observation = np.asarray(scene["joints_rad"], dtype=float)
-        if observation.shape != (6,) or not np.isfinite(observation).all():
-            raise ValueError("invalid observed joints")
-        if np.max(np.abs(observation - np.deg2rad(PROFILES["grab"]["joint_degrees"]))) > np.deg2rad(3):
-            raise RuntimeError("capture was not made at the grab observation pose")
-        if session is None:
-            with timing.stage("model_load"):
-                model, _, _ = load_model(DEFAULT_URDF, DEFAULT_POSES)
-                chain = ArmChain(model, PROFILES["joint_names"])
-        else:
-            chain = session.chain
-        context = collision_model(DEFAULT_URDF) if session is None else nullcontext(session.collision)
-        with context as (client, arm):
-            world = World(client, arm, geometry["center_base"], geometry["normal"],
-                          target=target_columns(geometry))
-            try:
-                world.carry_box(geometry["extents"])
-                solved, summary = search_grasps(chain, world, observation, geometry, timing)
-            finally:
-                world.close()
-                timing.flush()
+        world = World(*session.collision, geometry["center_base"], geometry["normal"],
+                      target=target_columns(geometry))
+        try:
+            world.carry_box(geometry["extents"])
+            solved, summary = search_grasps(session.chain, world, observation, geometry)
+        finally:
+            world.close()
         width, opening = solved["width"], solved["opening"]
         plan = dict(source="fresh_named_sam3_rgbd", object_name=str(scene["object_name"]),
             score=float(scene["score"]), captured_at=float(scene["captured_at"]), capture_path=str(Path(capture).resolve()),
@@ -327,14 +284,3 @@ def plan_capture(capture, output, *, session=None):
     print(json.dumps(plan, ensure_ascii=False, indent=2), flush=True)
     return plan
 
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--capture", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    plan_capture(args.capture, args.output)
-
-
-if __name__ == "__main__":
-    main()

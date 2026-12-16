@@ -4,11 +4,6 @@
 .workflow-progress{margin:-4px 0 13px;padding:8px 11px;border-left:3px solid #91b5f1;background:#edf3ff;color:#37649b;font-size:11px;line-height:1.7}
 .storage-status{margin-top:16px;padding:12px;border:1px solid var(--rule);border-radius:6px;font-size:11px;line-height:1.8}.storage-status strong{font-weight:600}.storage-status p{margin-top:4px;color:var(--muted)}@media(max-width:700px){.commands>.storage-status{grid-column:1/-1}}
 
-.login-card{max-width:380px;margin:12vh auto;padding:32px 24px;display:flex;flex-direction:column;gap:12px}
-.login-card form{display:flex;flex-direction:column;gap:10px}
-.login-card input{width:100%}
-.login-error{color:#b42318}
-@media (max-width:440px){.login-card{margin:6vh 16px;padding:24px 0}}
 .open-viewer{align-self:center;font-size:10px;color:var(--blue)}
 
 .switch-parts{display:flex;gap:14px;border:1px solid var(--rule);border-radius:6px;margin:12px 0;padding:9px}.switch-parts legend{font-size:11px;color:var(--muted)}.switch-parts label{font-size:12px;cursor:pointer}.switch-parts input{accent-color:var(--blue)}

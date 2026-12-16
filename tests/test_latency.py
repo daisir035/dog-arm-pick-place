@@ -48,36 +48,7 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), 'False')
 
 
-class StageTests(unittest.TestCase):
-    def script(self, directory, body):
-        (directory / 'stage.py').write_text(body)
-        return patch.object(workflow, 'HERE', directory)
-
-    def test_stage_runs_in_this_process_with_its_arguments(self):
-        with tempfile.TemporaryDirectory() as directory:
-            directory = Path(directory)
-            shared = sys.modules.setdefault('latency_probe', SimpleNamespace(seen=None))
-            body = 'import sys, latency_probe\nif __name__ == "__main__":\n    latency_probe.seen = sys.argv[1:]\n'
-            before = list(sys.argv)
-            with self.script(directory, body):
-                workflow.run('stage.py', 'grab', 3)
-            self.assertEqual(shared.seen, ['grab', '3'])
-            self.assertEqual(sys.argv, before)
-
-    def test_failed_stage_stops_the_workflow_like_a_failed_process(self):
-        for body in ('raise SystemExit(3)\n', 'raise SystemExit("bad stage")\n'):
-            with tempfile.TemporaryDirectory() as directory, self.script(Path(directory), body):
-                with self.assertRaises(subprocess.CalledProcessError):
-                    workflow.run('stage.py')
-
-    def test_clean_exit_and_real_errors_are_preserved(self):
-        with tempfile.TemporaryDirectory() as directory:
-            with self.script(Path(directory), 'raise SystemExit(0)\n'):
-                workflow.run('stage.py')
-            with self.script(Path(directory), 'raise RuntimeError("no feasible grasp")\n'):
-                with self.assertRaisesRegex(RuntimeError, 'no feasible grasp'):
-                    workflow.run('stage.py')
-
+class ServiceTests(unittest.TestCase):
     def test_services_are_checked_before_motion_and_only_when_configured(self):
         with patch('arm_only_plan_client.ready') as ready, patch.dict('os.environ', clear=True):
             workflow.check_services(segmentation=True)
@@ -155,33 +126,12 @@ class CameraRecoveryTests(unittest.TestCase):
         pipeline.wait_for_frames.side_effect = frame_error
         return pipeline
 
-    def start(self, pipelines):
-        rs = SimpleNamespace(camera_info=SimpleNamespace(usb_type_descriptor=1))
-        opened = [(p, self.device()) for p in pipelines]
-        with patch.dict(sys.modules, pyrealsense2=rs), patch.object(perception.time, 'sleep'), \
-                patch.object(perception, 'open_pipeline', side_effect=opened), \
-                patch('builtins.print'):
-            return perception.start_streaming(attempts=len(pipelines))
-
-    def test_silent_start_is_stopped_and_retried(self):
-        silent, good = self.pipeline(RuntimeError("Frame didn't arrive")), self.pipeline()
-        self.assertIs(self.start([silent, good])[0], good)
+    def test_failed_start_releases_the_camera_and_names_the_hardware(self):
+        silent = self.pipeline(RuntimeError("Frame didn't arrive"))
+        with patch.object(perception, 'open_pipeline', return_value=(silent, self.device())):
+            with self.assertRaisesRegex(RuntimeError, 'USB 3 cable'):
+                perception.start_streaming()
         silent.stop.assert_called_once()
-        good.stop.assert_not_called()
-
-    def test_giving_up_leaves_nothing_open_and_names_the_hardware(self):
-        silent = [self.pipeline(RuntimeError("Frame didn't arrive")) for _ in range(3)]
-        with self.assertRaisesRegex(RuntimeError, 'USB 3 cable'):
-            self.start(silent)
-        for pipeline in silent:
-            pipeline.stop.assert_called_once()
-
-    def test_busy_device_is_retried_rather_than_fatal(self):
-        good = self.pipeline()
-        rs = SimpleNamespace(camera_info=SimpleNamespace(usb_type_descriptor=1))
-        with patch.dict(sys.modules, pyrealsense2=rs), patch.object(perception.time, 'sleep'), patch('builtins.print'), \
-                patch.object(perception, 'open_pipeline', side_effect=[RuntimeError('busy'), (good, self.device())]):
-            self.assertIs(perception.start_streaming(attempts=2)[0], good)
 
     def test_failed_warm_up_holds_no_camera_so_the_cold_path_can_open_it(self):
         with patch.object(perception, 'start_streaming', side_effect=RuntimeError('no frames')), patch('builtins.print'):
@@ -202,12 +152,6 @@ class CameraRecoveryTests(unittest.TestCase):
         perception.warm_camera = warm
         perception.release_camera()
         warm.pipeline.stop.assert_called_once()
-
-
-class SingleCameraOwnerTests(unittest.TestCase):
-    def test_no_stage_reruns_the_module_that_owns_the_warm_camera(self):
-        source = (ROOT / 'server/arm_only_workflow.py').read_text()
-        self.assertNotIn('run("arm_only_perception.py"', source)
 
 
 class ConsoleLinkTests(unittest.TestCase):
@@ -259,14 +203,6 @@ class ConsoleLinkTests(unittest.TestCase):
         self.assertEqual(state['sam3'], 'starting')
         self.assertEqual((state['planner'], state['planner_error']), ('failed', 'OSError: port busy'))
 
-    def test_response_time_is_reported_once_from_the_click(self):
-        job = dict(id='a' * 32, action='grab', logs=[], started_at=arm_console.time.time() - 2, images={})
-        self.console.consume(job, 'move home [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]')
-        self.assertNotIn('latency', job)
-        self.console.consume(job, 'move raise [0.0, 62.0]')
-        self.console.consume(job, 'move turn_j1 [1]')
-        self.assertAlmostEqual(job['latency']['first_motion'], 2, delta=.2)
-        self.assertEqual(sum('下发到开始运动' in row['text'] for row in job['logs']), 1)
 
 
 if __name__ == '__main__':

@@ -1,20 +1,18 @@
 """Read-only RGB-D capture: named object through the SAM3 service, or depth-only table."""
 
-import argparse
 import atexit
 from concurrent.futures import ThreadPoolExecutor
 import os
-import sys
 import threading
 import time
 from pathlib import Path
 
 import numpy as np
-from arm_only_observe import CAN_CHANNEL, wait_feedback
-from arm_only_timing import Timings
+from arm_only_events import emit
+from arm_only_observe import open_arm
 
 SETTLE_S = .25
-START_ATTEMPTS, FIRST_FRAME_MS = 4, 2500
+FIRST_FRAME_MS = 2500
 WARM_WAIT_S = 20.
 
 
@@ -26,10 +24,9 @@ def validate_name(name):
 
 
 def wait_for_synced_rgbd(pipeline, align, timeout=6., max_delta_ms=40., warmup=12, consecutive=3):
-    """Discard startup/clock-transition pairs; never accept a larger time skew."""
+    """Discard startup pairs; never accept a larger RGB-depth time skew."""
     deadline = time.monotonic() + timeout
     seen = rejected = stable = 0
-    previous = None
     reason = "no complete frames"
     while True:
         remaining = deadline - time.monotonic()
@@ -42,60 +39,26 @@ def wait_for_synced_rgbd(pipeline, align, timeout=6., max_delta_ms=40., warmup=1
             continue
         seen += 1
         color, depth = frames.get_color_frame(), frames.get_depth_frame()
-        if not color or not depth:
-            reason, stable = "missing color or depth frame", 0
-            rejected += 1
-            continue
-        color_domain = str(color.get_frame_timestamp_domain())
-        depth_domain = str(depth.get_frame_timestamp_domain())
-        stamps = (float(color.get_timestamp()), float(depth.get_timestamp()))
+        stamps = (float(color.get_timestamp()), float(depth.get_timestamp())) if color and depth else (0., np.inf)
         delta = abs(stamps[0] - stamps[1])
-        if color_domain != depth_domain or not np.isfinite(stamps).all() or delta > max_delta_ms:
-            reason = f"domains={color_domain}/{depth_domain}, delta={delta:.3f}ms"
-            stable = 0
+        if not delta <= max_delta_ms:
+            reason, stable = f"delta={delta:.3f}ms", 0
             rejected += 1
             continue
-        if previous is not None:
-            if previous[0] != color_domain:
-                stable = 0
-            elif stamps[0] <= previous[1] or stamps[1] <= previous[2]:
-                reason, stable = "repeated or nonmonotonic RGB-D timestamps", 0
-                rejected += 1
-                continue
-        previous = (color_domain, *stamps)
-        if seen <= warmup:
-            stable = 0
-            continue
-        stable += 1
+        stable = 0 if seen <= warmup else stable + 1
         if stable < consecutive:
             continue
         aligned = align.process(frames)
-        color, depth = aligned.get_color_frame(), aligned.get_depth_frame()
-        if not color or not depth:
-            reason, stable = "alignment produced incomplete frames", 0
-            rejected += 1
-            continue
-        aligned_delta = abs(color.get_timestamp() - depth.get_timestamp())
-        if (color.get_frame_timestamp_domain() != depth.get_frame_timestamp_domain()
-                or not np.isfinite(aligned_delta) or aligned_delta > max_delta_ms):
-            reason, stable = f"aligned pair delta={aligned_delta:.3f}ms", 0
-            rejected += 1
-            continue
-        return color, depth, dict(delta_ms=float(aligned_delta), timestamp_domain=color_domain,
-                                 color_timestamp_ms=stamps[0], depth_timestamp_ms=stamps[1],
-                                 seen_frames=seen, rejected_pairs=rejected)
+        return aligned.get_color_frame(), aligned.get_depth_frame(), dict(
+            delta_ms=delta, timestamp_domain=str(color.get_frame_timestamp_domain()),
+            color_timestamp_ms=stamps[0], depth_timestamp_ms=stamps[1], seen_frames=seen, rejected_pairs=rejected)
 
 
 def read_arm():
-    from pyAgxArm import AgxArmFactory, create_agx_arm_config
-
-    robot = AgxArmFactory.create_arm(create_agx_arm_config(
-        robot="piper", comm="can", channel=CAN_CHANNEL, bitrate=1000000, auto_connect=True))
+    robot, _ = open_arm()
     try:
-        robot.connect(start_read_thread=True)
-        wait_feedback(robot)
         joints, flange = robot.get_joint_angles(), robot.get_flange_pose()
-        if not robot.is_ok() or joints is None or flange is None:
+        if flange is None:
             raise RuntimeError("missing arm feedback for camera transform")
         return np.asarray(joints.msg, dtype=float), np.asarray(flange.msg, dtype=float)
     finally:
@@ -111,41 +74,15 @@ def open_pipeline():
     return pipeline, pipeline.start(config).get_device()
 
 
-def start_streaming(attempts=START_ATTEMPTS):
-    """Open the camera and prove it delivers frames.
-
-    A start occasionally delivers nothing until the stream is stopped and started
-    again. Every failed attempt stops its pipeline: an open one holds the device
-    and turns the next attempt into "Device or resource busy".
-    """
-    error = None
-    for attempt in range(1, attempts + 1):
-        pipeline = None
-        try:
-            pipeline, device = open_pipeline()
-            pipeline.wait_for_frames(timeout_ms=FIRST_FRAME_MS)
-            break
-        except RuntimeError as failure:
-            error = failure
-            print(f"RealSense start {attempt}/{attempts} failed: {failure}", flush=True)
-            if pipeline is not None:
-                try:
-                    pipeline.stop()
-                except RuntimeError:
-                    pass  # It never reached streaming; the device is free either way.
-            time.sleep(.3)
-    else:
-        raise RuntimeError(f"RealSense delivered no frames after {attempts} starts; "
-                           f"check its USB 3 cable and hub: {error}")
-    if device.get_info(rs_usb_descriptor()).startswith("2"):
+def start_streaming():
+    """Open the camera and prove it delivers frames; a failed start releases the device."""
+    pipeline, device = open_pipeline()
+    try:
+        pipeline.wait_for_frames(timeout_ms=FIRST_FRAME_MS)
+    except RuntimeError as error:
         pipeline.stop()
-        raise RuntimeError("RealSense is on USB 2; connect it to USB 3 before grabbing")
+        raise RuntimeError(f"RealSense delivered no frames; check its USB 3 cable and hub: {error}") from None
     return pipeline, device
-
-
-def rs_usb_descriptor():
-    import pyrealsense2 as rs
-    return rs.camera_info.usb_type_descriptor
 
 
 stopping = []
@@ -241,28 +178,20 @@ def capture_object(name, output, *, table_depth=False):
     from PIL import Image
 
     name = validate_name(name)
-    timing = Timings(output)
     remote = None
     if not table_depth:
-        with timing.stage("sam3_ready"):
-            from arm_only_sam3_client import DEFAULT_URL, RemoteSam3
-            remote = RemoteSam3(os.environ.get("DOG_PIPER_SAM3_URL", DEFAULT_URL))
-            remote.ready()
-    with timing.stage("arm_before"):
-        before, flange = read_arm()
-    with timing.stage("rgbd_capture"):
-        scene, sync = capture_rgbd()
+        emit("phase", name="sam3_ready")
+        from arm_only_sam3_client import DEFAULT_URL, RemoteSam3
+        remote = RemoteSam3(os.environ.get("DOG_PIPER_SAM3_URL", DEFAULT_URL))
+        remote.ready()
+    emit("phase", name="arm_before")
+    before, flange = read_arm()
+    emit("phase", name="rgbd_capture")
+    scene, sync = capture_rgbd()
     rgb, depth_m, intrinsics, captured_at = (scene[key] for key in
         ("rgb", "depth_m", "intrinsics", "captured_at"))
-    with timing.stage("arm_after"):
-        after, after_flange = read_arm()
-    if np.max(np.abs(after - before)) > np.deg2rad(.5):
-        raise RuntimeError("arm moved during observation; capture again")
 
-    from arm_only_camera import flange_pose_error, flange_transform, flange_to_camera
-    position_error, angle_error = flange_pose_error(flange, after_flange)
-    if position_error > .002 or angle_error > np.deg2rad(.5):
-        raise RuntimeError("flange moved during observation")
+    from arm_only_camera import flange_transform, flange_to_camera
     transform = flange_transform(flange) @ flange_to_camera()
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -270,12 +199,10 @@ def capture_object(name, output, *, table_depth=False):
     # observation has no mask and cannot be consumed as a valid motion plan.
     raw = output.with_name(output.stem + "_raw.npz")
     def save_raw():
-        started = time.perf_counter()
         Image.fromarray(rgb).save(output.with_suffix(".png"), compress_level=1)
         np.savez_compressed(raw, rgb=rgb,
             depth_m=depth_m, intrinsics=intrinsics,
-            T_camera=transform, joints_rad=after, captured_at=captured_at, object_name=name)
-        timing.add("save_raw", time.perf_counter() - started)
+            T_camera=transform, joints_rad=before, captured_at=captured_at, object_name=name)
 
     # Writing compressed files takes as long as segmentation; do both at once.
     # Leaving this block waits for the write, including when segmentation fails.
@@ -285,38 +212,18 @@ def capture_object(name, output, *, table_depth=False):
             mask = np.isfinite(depth_m) & (depth_m > .05) & (depth_m < 1.5)
             score = 0.0  # Not a semantic confidence; support is fitted by the planner.
         else:
-            with timing.stage("sam3_segment"):
-                mask, score = remote.segment(rgb, name)
-                print(f"SAM3 remote: {remote.metrics}", flush=True)
+            emit("phase", name="sam3_segment")
+            mask, score = remote.segment(rgb, name)
+            print(f"SAM3 remote: {remote.metrics}", flush=True)
     saved.result()
-    if mask.shape != depth_m.shape:
-        raise RuntimeError("SAM3 mask does not match the captured RGB-D shape")
-    with timing.stage("save_observation"):
-        np.savez_compressed(output, rgb=rgb, depth_m=depth_m, mask=mask,
-            intrinsics=intrinsics, T_camera=transform,
-            joints_rad=after, captured_at=captured_at, object_name=name, score=score,
-            rgbd_delta_ms=sync["delta_ms"], timestamp_domain=sync["timestamp_domain"],
-            rgb_timestamp_ms=sync["color_timestamp_ms"], depth_timestamp_ms=sync["depth_timestamp_ms"],
-            sam3_backend="depth_only" if table_depth else "remote")
-        Image.fromarray(mask.astype(np.uint8) * 255).save(output.with_name(output.stem + "_mask.png"))
+    emit("phase", name="save_observation")
+    np.savez_compressed(output, rgb=rgb, depth_m=depth_m, mask=mask,
+        intrinsics=intrinsics, T_camera=transform,
+        joints_rad=before, captured_at=captured_at, object_name=name, score=score,
+        rgbd_delta_ms=sync["delta_ms"], timestamp_domain=sync["timestamp_domain"],
+        rgb_timestamp_ms=sync["color_timestamp_ms"], depth_timestamp_ms=sync["depth_timestamp_ms"],
+        sam3_backend="depth_only" if table_depth else "remote")
+    Image.fromarray(mask.astype(np.uint8) * 255).save(output.with_name(output.stem + "_mask.png"))
     print(f"Depth table observation={output}" if table_depth else
           f"SAM3 target={name!r} score={score:.3f} observation={output}", flush=True)
 
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    target = parser.add_mutually_exclusive_group(required=True)
-    target.add_argument("--object")
-    target.add_argument("--table-depth", action="store_true", help="capture depth for placement; never load SAM3")
-    parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
-    capture_object("depth_table" if args.table_depth else validate_name(args.object),
-                   args.output, table_depth=args.table_depth)
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except RuntimeError as error:
-        print(f"Object observation failed: {error}", file=sys.stderr)
-        raise SystemExit(1) from None

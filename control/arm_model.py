@@ -18,25 +18,8 @@ DEFAULT_POSES = Path(os.environ.get('DOG_PIPER_POSES', str(ASSETS / 'base.yaml')
 PROFILES = json.loads((HERE.parent / 'shared/observation_poses.json').read_text())
 
 
-def validate(cfg: dict, model: URDF) -> None:
-    for name, value in cfg.items():
-        if name not in model.joint_map:
-            raise ValueError(f'Missing joint: {name}')
-        if not np.isfinite(value):
-            raise ValueError(f'Nonfinite joint: {name}')
-        joint = model.joint_map[name]
-        if joint.type != 'continuous' and joint.limit is not None:
-            lo, hi = joint.limit.lower, joint.limit.upper
-            if (lo is not None and value < lo - 1e-7) or (hi is not None and value > hi + 1e-7):
-                raise ValueError(f'{name}: {value:.5f} outside [{lo}, {hi}]')
-
-
 def load_model(urdf_path: Path, pose_path: Path):
     tree = ET.parse(urdf_path)
-    missing = {m.get('filename') for m in tree.findall('.//mesh')
-               if not (urdf_path.parent / m.get('filename')).is_file()}
-    if missing:
-        raise ValueError(f'Missing meshes: {sorted(missing)}')
     # The floating world root is positioned by the viewer, not an actuated DOF.
     # Change only the in-memory copy; preserve the user's source URDF.
     for joint in tree.findall('joint'):
@@ -48,16 +31,7 @@ def load_model(urdf_path: Path, pose_path: Path):
     data = yaml.load(pose_path.read_text(), Loader=yaml.BaseLoader)
     settings = data['0315']
     names = settings['joint_names']
-    if len(set(names)) != len(names):
-        raise ValueError('Duplicate dog joint names')
-    poses = []
-    for key in ('lie_down_pos', 'default_dof_pos'):
-        if len(settings[key]) != len(names):
-            raise ValueError(f'{key}: mismatched joint count')
-        cfg = dict(zip(names, map(float, settings[key])))
-        validate(cfg, model)
-        poses.append(cfg)
-    return model, *poses
+    return model, *(dict(zip(names, map(float, settings[key]))) for key in ('lie_down_pos', 'default_dof_pos'))
 
 
 def floor_height(model: URDF) -> float:

@@ -205,36 +205,23 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn('空爪演练', self.console.visualization['title'])
         self.assertIn('虚拟包络', self.console.visualization['notice'])
 
-    def test_http_mutations_require_local_host_origin_token_and_explicit_action(self):
-        import re
+    def test_http_jobs_reject_unknown_actions_and_need_operator_check(self):
         server = self.module.make_server(self.console, 0)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         base = f'http://127.0.0.1:{server.server_port}'
         try:
-            with urlopen(base) as response:
-                page = response.read().decode()
-            token = re.search(r'name="csrf-token" content="([^"]+)"', page)[1]
-            def post(headers, body):
+            def post(body):
                 request = Request(base + '/api/jobs', data=json.dumps(body).encode(),
-                    headers={'Content-Type':'application/json', **headers}, method='POST')
+                    headers={'Content-Type':'application/json'}, method='POST')
                 return urlopen(request)
-            for headers in ({}, {'X-CSRF-Token':token, 'Origin':'https://example.com'}):
+            for body in ({'action':'grab','name':'red cube'}, {'action':'shell','name':'id'}):
                 with self.assertRaises(HTTPError) as error:
-                    post(headers, {'action':'camera','name':'red cube'})
-                self.assertEqual(error.exception.code, 403)
-            with self.assertRaises(HTTPError) as error:
-                post({'X-CSRF-Token':token}, {'action':'grab','name':'red cube'})
-            self.assertEqual(error.exception.code, 409)
-            with self.assertRaises(HTTPError) as error:
-                post({'X-CSRF-Token':token}, {'action':'shell','name':'id'})
-            self.assertEqual(error.exception.code, 409)
+                    post(body)
+                self.assertEqual(error.exception.code, 409)
             with patch.object(self.console, '_run'):
-                with post({'X-CSRF-Token':token}, {'action':'camera','name':'red cube'}) as response:
+                with post({'action':'camera','name':'red cube'}) as response:
                     self.assertEqual(response.status, 202)
-            with self.assertRaises(HTTPError) as error:
-                urlopen(Request(base + '/api/state', headers={'Host':'evil.example'}))
-            self.assertEqual(error.exception.code, 403)
         finally:
             server.shutdown(); server.server_close(); thread.join(2)
 

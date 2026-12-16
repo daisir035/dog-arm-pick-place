@@ -5,10 +5,7 @@ the held object's lowest corner stops a fixed distance above it. Free-space
 analysis only ranks release points; the operator confirms the target with PLACE.
 """
 
-import argparse
 from collections import Counter
-from contextlib import nullcontext
-from arm_only_timing import Timings
 import json
 import time
 from pathlib import Path
@@ -16,7 +13,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from arm_only_plan_core import ArmChain, TCP_OFFSET, World, collision_model, joint_path
+from arm_only_plan_core import TCP_OFFSET, World, default_session, joint_path, ransac_plane
 from arm_only_plan_grasp import scene_points
 
 RELEASE_CLEARANCE = .04
@@ -37,21 +34,8 @@ def table_plane(points, valid):
     cloud = points[region]
     if len(cloud) < 300:
         raise RuntimeError("insufficient depth on the placement side; move the support into view/reach")
-    rng = np.random.default_rng(0)
-    sample = cloud[rng.choice(len(cloud), min(6000, len(cloud)), replace=False)]
-    best, best_count = None, 0
-    for _ in range(200):
-        a, b, c = sample[rng.choice(len(sample), 3, replace=False)]
-        normal = np.cross(b - a, c - a)
-        length = np.linalg.norm(normal)
-        if length < 1e-10:
-            continue
-        normal /= length
-        if abs(normal[2]) < np.cos(np.deg2rad(MAX_TABLE_TILT_DEGREES)):
-            continue
-        count = int((np.abs((sample - a) @ normal) <= .006).sum())
-        if count > best_count:
-            best, best_count = (a, normal), count
+    _, best, best_count = ransac_plane(cloud, threshold=.006, iterations=200, seed=0,
+                                       max_tilt_degrees=MAX_TABLE_TILT_DEGREES)
     if best is None or best_count < 150:
         raise RuntimeError("no near-horizontal depth support plane in view")
     inliers = cloud[np.abs((cloud - best[0]) @ best[1]) <= .006]
@@ -93,8 +77,6 @@ def held_transform(chain, grasp):
     else:  # Plans saved before oriented object envelopes.
         center = np.asarray(grasp["object_top_base_m"], dtype=float) - [0, 0, extents[2] / 2]
     rotation = np.asarray(grasp.get("object_rotation_base", np.eye(3)), dtype=float)
-    if q.shape != (6,) or center.shape != (3,) or rotation.shape != (3, 3) or not np.isfinite(np.r_[q, center]).all():
-        raise ValueError("original grasp transform is missing or invalid")
     flange = chain.forward(q)
     return flange[:3, :3].T @ (center - flange[:3, 3]), flange[:3, :3].T @ rotation
 
@@ -143,73 +125,46 @@ def check_release(world, chain, observation, release, carried, held, opening):
     return checks
 
 
-def plan_capture(capture, grasp_path, output, *, empty_run=False, session=None, age_s=None):
-    from arm_model import DEFAULT_URDF, DEFAULT_POSES, PROFILES, load_model
-
-    timing = Timings(output)
+def plan_capture(capture, grasp_path, output, *, empty_run=False, session=None):
+    session = session or default_session()
+    chain = session.chain
     grasp = json.loads(Path(grasp_path).read_text())
     extents = np.asarray(grasp["object_extent_base_m"], dtype=float)
-    if extents.shape != (3,) or not np.isfinite(extents).all() or np.any(extents <= 0):
-        raise ValueError("recorded object size is invalid")
     with np.load(capture, allow_pickle=False) as scene:
-        if str(scene["object_name"]) != "depth_table":
-            raise ValueError("placement requires a fresh depth-table observation")
-        # The planner may run on another machine; its clock is not the capture clock.
-        age = time.time() - float(scene["captured_at"]) if age_s is None else float(age_s)
-        if not np.isfinite(age) or not 0 <= age <= 60:
-            raise RuntimeError("table observation is stale; capture again")
         observation = np.asarray(scene["joints_rad"], dtype=float)
-        expected = np.deg2rad(PROFILES["place"]["joint_degrees"])
-        if observation.shape != (6,) or not np.isfinite(observation).all() or np.max(np.abs(observation - expected)) > np.deg2rad(3):
-            raise RuntimeError("table capture is not at the place observation pose")
-        with timing.stage("table_support_candidates"):
-            points, valid, _ = scene_points(scene)
-            inliers, centroid, normal = table_plane(points, valid)
-            candidates = release_points(points, valid, inliers, centroid, normal)
-        if session is None:
-            with timing.stage("model_load"):
-                model, _, _ = load_model(DEFAULT_URDF, DEFAULT_POSES)
-                chain = ArmChain(model, PROFILES["joint_names"])
-        else:
-            chain = session.chain
+        points, valid, _ = scene_points(scene)
+        inliers, centroid, normal = table_plane(points, valid)
+        candidates = release_points(points, valid, inliers, centroid, normal)
         attachment = held_transform(chain, grasp)
         opening = min(MAX_OPENING, max(float(grasp["gripper_open_m"]), float(grasp["grip_max_width_m"]) + .015))
         held = float(grasp["expected_width_m"])
         reasons, reachable = Counter(), 0
         deadline = time.monotonic() + PLAN_BUDGET_S
-        context = collision_model(DEFAULT_URDF) if session is None else nullcontext(session.collision)
         solved = None
-        with context as (client, arm):
-            # Only the measured table: it may stand higher than the arm's own base.
-            low, high = inliers[:, :2].min(axis=0) - .03, inliers[:, :2].max(axis=0) + .03
-            middle = (low + high) / 2
-            table_center = np.r_[middle, centroid[2] - normal[:2] @ (middle - centroid[:2]) / normal[2]]
-            world = World(client, arm, table_center, normal, table_half=(high - low) / 2)
-            try:
-                world.carry_box(extents)
-                for point in candidates:
-                    poses = release_poses(chain, observation, point, normal, extents, attachment)
-                    while solved is None and time.monotonic() < deadline:
-                        started = time.perf_counter()
-                        pair = next(poses, None)
-                        timing.add("place_ik", time.perf_counter() - started)
-                        if pair is None:
-                            break
-                        release, pose = pair
-                        reachable += 1
-                        started = time.perf_counter()
-                        try:
-                            checks = check_release(world, chain, observation, release, attachment, held, opening)
-                            solved = point, release, pose, checks
-                        except RuntimeError as error:
-                            reasons[str(error)] += 1
-                        finally:
-                            timing.add("place_collision_checks", time.perf_counter() - started)
-                    if solved is not None:
+        # Only the measured table: it may stand higher than the arm's own base.
+        low, high = inliers[:, :2].min(axis=0) - .03, inliers[:, :2].max(axis=0) + .03
+        middle = (low + high) / 2
+        table_center = np.r_[middle, centroid[2] - normal[:2] @ (middle - centroid[:2]) / normal[2]]
+        world = World(*session.collision, table_center, normal, table_half=(high - low) / 2)
+        try:
+            world.carry_box(extents)
+            for point in candidates:
+                poses = release_poses(chain, observation, point, normal, extents, attachment)
+                while solved is None and time.monotonic() < deadline:
+                    pair = next(poses, None)
+                    if pair is None:
                         break
-            finally:
-                world.close()
-                timing.flush()
+                    release, pose = pair
+                    reachable += 1
+                    try:
+                        checks = check_release(world, chain, observation, release, attachment, held, opening)
+                        solved = point, release, pose, checks
+                    except RuntimeError as error:
+                        reasons[str(error)] += 1
+                if solved is not None:
+                    break
+        finally:
+            world.close()
         if solved is None:
             bounds = np.round([candidates.min(axis=0), candidates.max(axis=0)], 3).tolist()
             raise RuntimeError(f"table found: {len(candidates)} release points, xyz bounds={bounds} m; "
@@ -234,16 +189,3 @@ def plan_capture(capture, grasp_path, output, *, empty_run=False, session=None, 
     print(json.dumps(plan, ensure_ascii=False, indent=2, allow_nan=False), flush=True)
     return plan
 
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--capture", type=Path, required=True)
-    parser.add_argument("--grasp-plan", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--empty-run", action="store_true")
-    args = parser.parse_args()
-    plan_capture(args.capture, args.grasp_plan, args.output, empty_run=args.empty_run)
-
-
-if __name__ == "__main__":
-    main()

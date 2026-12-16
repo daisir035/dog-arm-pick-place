@@ -38,6 +38,52 @@ def load_settings(path=SETTINGS, *, execute=False):
     return validate_settings(json.loads(Path(path).read_text()), execute=execute)
 
 
+def observation_profile():
+    profile = json.loads(SETTINGS.with_name('observation_poses.json').read_text())['switch']
+    finite_vector(profile['joint_degrees'], 6, 'observation target')
+    distance = float(profile['wall_distance_m'])
+    if not np.isfinite(distance) or not .15 <= distance <= 1.:
+        raise ValueError('invalid switch observation wall distance')
+    return profile
+
+
+def observation_stages(start, profile):
+    start = finite_vector(start, 6, 'observation start')
+    target = np.deg2rad(finite_vector(profile['joint_degrees'], 6, 'observation target'))
+    if np.max(np.abs(start - target)) <= np.deg2rad(.5):
+        return []
+    if np.max(np.abs(start)) > np.deg2rad(.5):
+        raise RuntimeError('switch observation requires the measured zero pose; inspect and recover before retrying')
+    raised = target.copy()
+    raised[0] = 0.
+    return [dict(name='raise', joints_rad=raised.tolist()), dict(name='turn_j1', joints_rad=target.tolist())]
+
+
+def validate_observation_plan(plan, *, now=None):
+    profile = observation_profile()
+    if (plan.get('source') != 'fresh_switch_observe_feedback' or plan.get('mode') != 'arm_only_switch_observe'
+            or plan.get('profile') != profile):
+        raise ValueError('switch observation plan does not match board configuration')
+    age = (time.time() if now is None else now) - float(plan['captured_at'])
+    if not np.isfinite(age) or not 0 <= age <= MAX_AGE:
+        raise RuntimeError('switch observation plan expired; read fresh feedback')
+    expected = observation_stages(plan['start_joints_rad'], profile)
+    stages = plan.get('stages', [])
+    if len(stages) != len(expected):
+        raise ValueError('invalid switch observation stages')
+    for actual, wanted in zip(stages, expected):
+        if (actual.get('name') != wanted['name'] or not np.allclose(
+                finite_vector(actual['joints_rad'], 6, 'observation stage'), wanted['joints_rad'], atol=1e-8, rtol=0)):
+            raise ValueError('switch observation path differs from the configured target')
+    width = float(plan['gripper_width_m'])
+    if not np.isfinite(width) or not 0 <= width <= .085:
+        raise ValueError('invalid switch observation gripper width')
+    checks = plan.get('collision_checks', [])
+    if [c['phase'] for c in checks] != [s['name'] for s in stages] or any(c.get('samples', 0) < 2 for c in checks):
+        raise ValueError('switch observation collision checks are incomplete')
+    return plan
+
+
 def validate_switch_plan(plan, settings, part, *, now=None, execute=False):
     validate_settings(settings, execute=execute)
     if part not in ('upper', 'lower') or plan.get('part') != part:

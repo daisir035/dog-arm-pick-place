@@ -15,7 +15,7 @@ SERVER="$ROOT_DIR/server"
 RUNS="$ROOT_DIR/runs"
 
 NEEDS_LOCK=false
-case "${1:-}" in camera|switch|status|check|gc|enable|home|can-reset) NEEDS_LOCK=true ;; esac
+case "${1:-}" in camera|switch|switch-observe|status|check|enable|home|can-reset) NEEDS_LOCK=true ;; esac
 for argument in "$@"; do
   if [[ "$argument" == --execute ]]; then NEEDS_LOCK=true; fi
 done
@@ -23,12 +23,8 @@ if [[ "$NEEDS_LOCK" == true && "${DOG_PIPER_TASK_LOCKED:-}" != 1 ]]; then
   mkdir -p "$RUNS"
   exec flock -n -E 75 "$RUNS/.hardware-task.lock" env DOG_PIPER_TASK_LOCKED=1 "$0" "$@"
 fi
-if [[ "${1:-}" == gc ]]; then
-  exec "$PYTHON" "$ROOT_DIR/shared/arm_only_retention.py" gc --root "$RUNS/gui" "${@:2}"
-fi
-if [[ -n "${DOG_PIPER_GUI_JOB_ID:-}" && "${DOG_PIPER_RETENTION_WRAPPED:-}" != 1 ]]; then
-  exec "$PYTHON" "$ROOT_DIR/shared/arm_only_retention.py" run \
-    --root "$RUNS/gui" --job-id "$DOG_PIPER_GUI_JOB_ID" -- "$0" "$@"
+if [[ -n "${DOG_PIPER_GUI_JOB_ID:-}" ]]; then
+  "$PYTHON" "$ROOT_DIR/shared/arm_only_retention.py" "$RUNS/gui" || echo "历史清理失败" >&2
 fi
 case "${1:-}" in
   status)
@@ -45,4 +41,7 @@ case "${1:-}" in
     exec "$PYTHON" "$SERVER/arm_only_sam3_client.py" "$@" --url "$DOG_PIPER_SAM3_URL"
     ;;
 esac
+if [[ "${1:-}" == switch-observe ]]; then
+  exec "$PYTHON" "$SERVER/arm_only_switch.py" "${@:2}"
+fi
 exec "$PYTHON" "$SERVER/arm_only_workflow.py" "$@"
